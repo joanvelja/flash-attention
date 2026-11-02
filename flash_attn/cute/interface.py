@@ -2148,8 +2148,8 @@ def _flash_attn_bwd(
     else:
         _validate_tensor(dv, "dv", v.shape, out_torch_dtype, device)
 
-    # Keep accumulator allocation, zeroing, and readback aligned with SM90's swapped MMA.
-    hdim_multiple_of = 64 if config.dKV_swapAB else 32
+    # Match the main kernel's accumulator width for allocation, zeroing, and readback.
+    hdim_multiple_of = 64 if config.dKV_swapAB else (16 if arch // 10 == 9 else 32)
     head_dim_rounded = (head_dim + hdim_multiple_of - 1) // hdim_multiple_of * hdim_multiple_of
 
     # Per-head scratch (dq_accum, dpsum, lse_log2, dQ_semaphore): pack_gqa stores it per KV
