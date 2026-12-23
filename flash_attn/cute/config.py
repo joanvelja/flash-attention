@@ -3798,6 +3798,14 @@ def select_sm90_bwd_tile(
             SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=False,
             AtomLayoutMSdP=1, AtomLayoutNdKV=2, AtomLayoutMdQ=1,
         )
+    elif head_dim == head_dim_v == 512:
+        return dict(
+            tile_m=64, tile_n=32,
+            num_stages_Q=1, num_stages_dO=1, num_stages_PdS=2,
+            SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=False,
+            AtomLayoutMSdP=1, AtomLayoutNdKV=1, AtomLayoutMdQ=1,
+            dQ_single_wg=False,
+        )
     # hdim 256. The smem dQaccum staging buffer (64 KB) leaves no room for the C++ FA3
     # tile (64x80, 2-stage Q); 64x48 is the largest tile_n that fits a 2-stage Q pipeline,
     # and dKV_swapAB (hdim on WGMMA's M axis) is what allows tile_n=48. It also rounds
@@ -3851,7 +3859,11 @@ def fit_sm90_bwd_tile_to_block_sparsity(
             and not fields["dKV_swapAB"]
         ):
             # Keep keys on WGMMA's 64-row axis.
-            updates.update(AtomLayoutMSdP=num_wg * 64 // tile_n, AtomLayoutNdKV=tile_n // 64)
+            atom_m = num_wg * 64 // tile_n
+            # Swapped SdP stores C with stmatrix.x4. 80 / 2 gives 20 values per lane.
+            if tile_m % (16 * atom_m):
+                tile_m = 64
+            updates.update(AtomLayoutMSdP=atom_m, AtomLayoutNdKV=tile_n // 64)
         elif split_channels or tile_n % (16 * num_wg) == 0:
             # With swapped dK/dV, split channels when possible. Splitting keys instead
             # requires a multiple of 16 keys per warp group for correct dK/dV.
@@ -4098,7 +4110,8 @@ def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> i
         (config.tile_m * tile_hdimv * dO_stage * element_bytes, 1024),  # sdO
         (0 if mma_dkv_is_rs else PdS_bytes, 1024),  # sP
         (PdS_bytes, 1024),  # sdS
-        (4 * config.tile_m * tile_hdim, 1024),  # sdQaccum (fp32)
+        # Split dQ stores through sQ. dKV has both P and dS, so it sets the peak.
+        (0 if tile_hdim == tile_hdimv == 512 else 4 * config.tile_m * tile_hdim, 1024),
     )
     total = 0
     for size, align in buffers:
@@ -4119,7 +4132,15 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
     if inputs.qhead_per_kvhead > 1 and inputs.head_dim != inputs.head_dim_v:
         raise ValueError("SM90 GQA backward requires head_dim == head_dim_v")
     Q_stage = config.num_stages_Q
-    if config.num_stages_dO not in (1, Q_stage) or config.num_stages_PdS not in (1, Q_stage):
+    if inputs.head_dim == inputs.head_dim_v == 512:
+        if inputs.use_block_sparsity:
+            raise ValueError("SM90 head_dim=512 split backward does not support block sparsity")
+        required = select_sm90_bwd_tile(512, 512, inputs.causal, inputs.local, None)
+        required.update(num_threads=384, V_in_regs=False)
+        for field, expected in required.items():
+            if getattr(config, field) != expected:
+                raise ValueError(f"SM90 head_dim=512 split backward requires {field}={expected}")
+    elif config.num_stages_dO not in (1, Q_stage) or config.num_stages_PdS not in (1, Q_stage):
         raise ValueError(
             f"SM90 backward needs dO and PdS stages of 1 or num_stages_Q={Q_stage}, got "
             f"{(config.num_stages_dO, config.num_stages_PdS)}"
@@ -4149,6 +4170,17 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
                 f"SM90 {name} WGMMA (swapAB={swap}) cannot tile {m}x{n} over "
                 f"{atom_m}x{atom_n} warp groups of 64-row atoms"
             )
+        instruction_n = n // atom_n
+        if instruction_n > 256:
+            raise ValueError(f"SM90 {name} instruction N={instruction_n} exceeds 256")
+        # The swapped path uses stmatrix.x4 on a 64 x instruction_n C atom.
+        # The unswapped SdP path already selects x2 when needed.
+        if swap and instruction_n % 16:
+            raise ValueError(
+                f"SM90 {name} stmatrix.x4 requires N divisible by 16, got {instruction_n}"
+            )
+    if config.tile_m > 256:
+        raise ValueError("SM90 preprocess handles at most 256 LSE rows per tile")
     smem_bytes = sm90_bwd_smem_bytes(config, tile_hdim, tile_hdimv)
     if smem_bytes > SM90_SMEM_BYTES:
         raise ValueError(

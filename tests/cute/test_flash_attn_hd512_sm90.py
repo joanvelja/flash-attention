@@ -11,6 +11,7 @@ import torch
 from flash_attn.cute import flash_attn_func, flash_attn_varlen_func, utils
 from flash_attn.cute.block_sparsity import BlockSparseTensorsTorch
 from flash_attn.cute.config import FwdHeuristicInputs, select_fwd_config
+from flash_attn.cute.interface import _flash_attn_bwd
 from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
 
 pytestmark = pytest.mark.skipif(
@@ -102,9 +103,7 @@ def _inputs(dtype, g, m=65, n=129, batch=1, kv_heads=2):
 @maybe_fake_tensor_mode(FAKE)
 def test_forward(dtype, pack, g, mode):
     q, k, v = _inputs(dtype, g)
-    out, lse = flash_attn_func(
-        q, k, v, pack_gqa=pack, return_lse=True, **_kwargs(mode, 65)
-    )
+    out, lse = flash_attn_func(q, k, v, pack_gqa=pack, return_lse=True, **_kwargs(mode, 65))
     if is_fake_mode():
         return
     _check(out[0], lse[0], _reference(q[0], k[0], v[0], mode))
@@ -156,10 +155,7 @@ def test_empty_and_partial_tiles(layout, with_sink):
     if layout != "used":
         if layout == "packed":
             q = torch.cat([q[b, :m] for b, (m, n) in enumerate(lengths)])
-            k, v = (
-                torch.cat([x[b, :n] for b, (m, n) in enumerate(lengths)])
-                for x in (k, v)
-            )
+            k, v = (torch.cat([x[b, :n] for b, (m, n) in enumerate(lengths)]) for x in (k, v))
             oq, ok = [0, 129, 258, 323], [0, 0, 33, 108]
         else:
             q, k, v = (x.flatten(0, 1) for x in (q, k, v))
@@ -213,14 +209,6 @@ def test_sparse_empty_and_full():
     _check(out[0, 64:], lse[0, :, 64:], _reference(q[0, 64:], k[0], v[0], "score"))
 
 
-def test_backward_unavailable():
-    q, k, v = _inputs(torch.float16, 1)
-    with pytest.raises(
-        ValueError, match="head_dim=512 backward is not yet supported on SM90"
-    ):
-        flash_attn_func(q.requires_grad_(), k, v)
-
-
 def _make_annotated_prefix_mask():
     @cute.jit
     def prefix_mask(b, h, q_idx, k_idx, seqlen_info, aux_tensors):
@@ -231,39 +219,81 @@ def _make_annotated_prefix_mask():
     return prefix_mask
 
 
+@pytest.mark.parametrize("head_dim", [128, 512])
 @pytest.mark.parametrize("varlen", [False, True])
 @maybe_fake_tensor_mode(FAKE)
-def test_annotated_prefix_pruning(varlen):
+def test_annotated_prefix_pruning(head_dim, varlen):
     mask = _make_annotated_prefix_mask()
-    q, k, v = _inputs(torch.bfloat16, 4, m=195, n=195, batch=2, kv_heads=1)
+    torch.manual_seed(0)
+    q, k, v = [
+        torch.randn(2, 195, h, head_dim, device="cuda", dtype=torch.bfloat16)
+        for h in (4, 1, 1)
+    ]
     prefixes = [49, 131]
     aux = [torch.tensor(prefixes, device="cuda", dtype=torch.int32)]
+    scale = 1.0 / math.sqrt(head_dim)
     if not varlen:
+        q_in, k_in, v_in = (t.detach().clone().requires_grad_() for t in (q, k, v))
         out, lse = flash_attn_func(
-            q, k, v, mask_mod=mask, aux_tensors=aux, pack_gqa=True, return_lse=True
+            q_in,
+            k_in,
+            v_in,
+            mask_mod=mask,
+            aux_tensors=aux,
+            pack_gqa=True,
+            deterministic=True,
+            return_lse=True,
         )
+        do = torch.randn_like(out)
+        grads = torch.autograd.grad(out, (q_in, k_in, v_in), do)
         with pytest.raises(ValueError, match="prefix mask"):
             flash_attn_func(
                 q, k, v, mask_mod=mask, aux_tensors=[torch.zeros(3, device="cuda", dtype=torch.int32)]
             )
+        with pytest.raises(ValueError, match="prefix mask"):
+            _flash_attn_bwd(
+                q,
+                k,
+                v,
+                out.detach(),
+                do,
+                lse.detach(),
+                mask_mod=mask,
+                aux_tensors=[torch.zeros(3, device="cuda", dtype=torch.int32)],
+            )
         if is_fake_mode():
             return
+        out2, _ = flash_attn_func(
+            q_in,
+            k_in,
+            v_in,
+            mask_mod=mask,
+            aux_tensors=aux,
+            pack_gqa=True,
+            deterministic=True,
+            return_lse=True,
+        )
+        for a, b in zip(grads, torch.autograd.grad(out2, (q_in, k_in, v_in), do)):
+            assert torch.equal(a, b)
         for b, p in enumerate(prefixes):
+            qf, kf, vf = (t[b].detach().float().requires_grad_() for t in (q, k, v))
             s = (
-                q[b].float().transpose(0, 1)
-                @ k[b].float().repeat_interleave(4, 1).transpose(0, 1).transpose(-2, -1)
-                / math.sqrt(512)
+                qf.transpose(0, 1)
+                @ kf.repeat_interleave(4, 1).transpose(0, 1).transpose(-2, -1)
+                * scale
             )
             idx = torch.arange(195, device="cuda")
             s = s.masked_fill((idx[None, :] > idx[:, None]) & (idx[None, :] >= p), -torch.inf)
             l_ref = s.logsumexp(-1)
-            o_ref = (s.softmax(-1) @ v[b].float().repeat_interleave(4, 1).transpose(0, 1)).transpose(0, 1)
+            o_ref = (s.softmax(-1) @ vf.repeat_interleave(4, 1).transpose(0, 1)).transpose(0, 1)
             _check(out[b], lse[b], (o_ref, l_ref))
+            for a, e in zip(grads, torch.autograd.grad(o_ref, (qf, kf, vf), do[b].float())):
+                _check_grad(a[b], e, q.dtype)
     else:
         lengths = [131, 195]
-        qp = torch.cat([q[b, :n] for b, n in enumerate(lengths)])
-        kp = torch.cat([k[b, :n] for b, n in enumerate(lengths)])
-        vp = torch.cat([v[b, :n] for b, n in enumerate(lengths)])
+        qp = torch.cat([q[b, :n] for b, n in enumerate(lengths)]).detach().requires_grad_()
+        kp = torch.cat([k[b, :n] for b, n in enumerate(lengths)]).detach().requires_grad_()
+        vp = torch.cat([v[b, :n] for b, n in enumerate(lengths)]).detach().requires_grad_()
         cu = torch.tensor([0, 131, 326], device="cuda", dtype=torch.int32)
         out, lse = flash_attn_varlen_func(
             qp,
@@ -276,19 +306,337 @@ def test_annotated_prefix_pruning(varlen):
             mask_mod=mask,
             aux_tensors=aux,
             pack_gqa=True,
+            deterministic=True,
             return_lse=True,
         )
+        do = torch.randn_like(out)
+        grads = torch.autograd.grad(out, (qp, kp, vp), do)
         if is_fake_mode():
             return
+        out2, _ = flash_attn_varlen_func(
+            qp,
+            kp,
+            vp,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=195,
+            max_seqlen_k=195,
+            mask_mod=mask,
+            aux_tensors=aux,
+            pack_gqa=True,
+            deterministic=True,
+            return_lse=True,
+        )
+        for a, b in zip(grads, torch.autograd.grad(out2, (qp, kp, vp), do)):
+            assert torch.equal(a, b)
         for b, (n, p) in enumerate(zip(lengths, prefixes)):
             sl = slice(int(cu[b]), int(cu[b + 1]))
+            qf, kf, vf = (t[sl].detach().float().requires_grad_() for t in (qp, kp, vp))
             s = (
-                qp[sl].float().transpose(0, 1)
-                @ kp[sl].float().repeat_interleave(4, 1).transpose(0, 1).transpose(-2, -1)
-                / math.sqrt(512)
+                qf.transpose(0, 1)
+                @ kf.repeat_interleave(4, 1).transpose(0, 1).transpose(-2, -1)
+                * scale
             )
             idx = torch.arange(n, device="cuda")
             s = s.masked_fill((idx[None, :] > idx[:, None]) & (idx[None, :] >= p), -torch.inf)
             l_ref = s.logsumexp(-1)
-            o_ref = (s.softmax(-1) @ vp[sl].float().repeat_interleave(4, 1).transpose(0, 1)).transpose(0, 1)
+            o_ref = (s.softmax(-1) @ vf.repeat_interleave(4, 1).transpose(0, 1)).transpose(0, 1)
             _check(out[sl], lse[:, sl], (o_ref, l_ref))
+            for a, e in zip(grads, torch.autograd.grad(o_ref, (qf, kf, vf), do[sl].float())):
+                _check_grad(a[sl], e, q.dtype)
+
+
+@cute.jit
+def _score_bwd(grad, score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return grad * 0.625
+
+
+def _check_grad(actual, expected, dtype):
+    # Check the whole gradient as well as individual errors on low-magnitude rows.
+    eps = torch.finfo(dtype).eps
+    err = (actual.float() - expected.float()).norm()
+    assert err <= 2 * eps * expected.float().norm() + 1e-5
+    torch.testing.assert_close(actual.float(), expected.float(), rtol=4 * eps, atol=3 * eps)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "g,mode",
+    [
+        (1, "plain"),
+        (1, "causal"),
+        (2, "local"),
+        (3, "prefix"),
+        (4, "score"),
+        (7, "softcap"),
+        (8, "causal"),
+        (16, "plain"),
+        (3, "sink"),
+    ],
+)
+@maybe_fake_tensor_mode(FAKE)
+def test_backward(dtype, g, mode):
+    q, k, v = _inputs(dtype, g, m=131, n=161, kv_heads=4 if g == 8 else 1)
+    leaves = [x.requires_grad_() for x in (q, k, v)]
+    kwargs = _kwargs(mode, len(q[0]))
+    if mode == "score":
+        kwargs.update(score_mod_bwd=_score_bwd)
+    if mode == "sink":
+        sink = torch.tensor([100.0, 0.0, 3.0], device="cuda", requires_grad=True)
+        leaves.append(sink)
+        kwargs.update(learnable_sink=sink)
+    do = torch.randn_like(q)
+    dl = torch.randn(1, q.shape[2], q.shape[1], device="cuda")
+    det = g in (1, 3, 8)
+
+    def run():
+        out, lse = flash_attn_func(q, k, v, return_lse=True, deterministic=det, **kwargs)
+        return torch.autograd.grad((out, lse), leaves, (do, dl))
+
+    grads = run()
+    if is_fake_mode():
+        return
+    if det:
+        for a, b in zip(grads, run()):
+            assert torch.equal(a, b)
+    refs = [x.detach().float().requires_grad_() for x in leaves]
+    o, l = _reference(*(x[0] for x in refs[:3]), mode, refs[3] if mode == "sink" else None)
+    expected = torch.autograd.grad((o, l), refs, (do[0].float(), dl[0]))
+    for a, b in zip(grads, expected):
+        _check_grad(a, b, dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("layout,g", [("cu", 1), ("cu", 8), ("used", 1), ("used", 7), ("both", 3)])
+@maybe_fake_tensor_mode(FAKE)
+def test_backward_ragged(dtype, layout, g):
+    # A zero-length sequence on either side, independently poisoned physical
+    # tails, and sentinel outputs distinguish TMA load leaks from store leaks.
+    q, k, v = _inputs(dtype, g, 145, 101, 3, 1)
+    lengths = [(132, 69), (0, 33), (129, 0)]
+
+    def meta(xs):
+        return torch.tensor(xs, dtype=torch.int32, device="cuda")
+
+    kw = dict(causal=True, deterministic=True, max_seqlen_q=145, max_seqlen_k=101)
+    if layout != "cu":
+        kw.update(seqused_q=meta([132, 0, 129]), seqused_k=meta([69, 33, 0]))
+    oq, ok = [0, 145, 290, 435], [0, 101, 202, 303]
+    if layout == "cu":
+        oq, ok = [0, 132, 132, 261], [0, 69, 102, 102]
+    if layout != "used":
+        q, k, v = (x.flatten(0, 1) for x in (q, k, v))
+        kw.update(cu_seqlens_q=meta(oq), cu_seqlens_k=meta(ok))
+    sink = torch.arange(g, device="cuda", dtype=torch.float32)
+    out, lse = flash_attn_varlen_func(q, k, v, return_lse=True, learnable_sink=sink, **kw)
+    do = torch.randn_like(q)
+    dl = torch.randn_like(lse)
+
+    def run(q, k, v, do):
+        return _flash_attn_bwd(
+            q,
+            k,
+            v,
+            out,
+            do,
+            lse,
+            dlse=dl,
+            learnable_sink=sink,
+            dq=torch.full_like(q, -77),
+            dk=torch.full_like(k, -77),
+            dv=torch.full_like(v, -77),
+            **kw,
+        )
+
+    clean = run(q, k, v, do)
+    if is_fake_mode():
+        return
+    flat = lambda t: t.reshape(-1, *t.shape[-2:])
+    valid_q, valid_k = (torch.zeros(len(flat(x)), device="cuda", dtype=torch.bool) for x in (q, k))
+    dsink = torch.zeros_like(sink)
+    for b, (m, n) in enumerate(lengths):
+        qs, ks = slice(oq[b], oq[b] + m), slice(ok[b], ok[b] + n)
+        valid_q[qs] = True
+        valid_k[ks] = True
+        refs = [
+            x.detach().float().requires_grad_()
+            for x in (flat(q)[qs], flat(k)[ks], flat(v)[ks], sink)
+        ]
+        o, l = _reference(*refs[:3], "causal", refs[3])
+        expected = torch.autograd.grad(
+            (o, l),
+            refs,
+            (flat(do)[qs].float(), dl[b, :, :m] if layout == "used" else dl[:, qs]),
+        )
+        for actual, ref, sl in zip(clean[:3], expected[:3], (qs, ks, ks)):
+            _check_grad(flat(actual)[sl], ref, dtype)
+        dsink += expected[3]
+    _check_grad(clean[3], dsink, dtype)
+    for i, valid in enumerate((valid_q, valid_k, valid_k, valid_q)):
+        args = [q, k, v, do]
+        args[i] = args[i].clone()
+        flat(args[i])[~valid] = torch.nan
+        result = run(*args)
+        for actual, baseline, rows in zip(result, clean, (valid_q, valid_k, valid_k)):
+            assert (flat(actual)[~rows] == -77).all()
+            assert torch.equal(flat(actual)[rows], flat(baseline)[rows])
+        assert torch.equal(result[3], clean[3])
+    if layout == "cu":
+        # Unbounded loads can reach another sequence's *valid* rows. Only
+        # compare the first sequence when intentionally poisoning its neighbor.
+        for i, start in enumerate((oq[1], ok[1], ok[1], oq[1])):
+            args = [q, k, v, do]
+            args[i] = args[i].clone()
+            args[i][start] = torch.nan
+            result = run(*args)
+            for actual, baseline, end in zip(result, clean, (oq[1], ok[1], ok[1])):
+                assert torch.equal(actual[:end], baseline[:end])
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("empty_k", [False, True])
+@maybe_fake_tensor_mode(FAKE)
+def test_backward_physical_empty(packed, empty_k):
+    q, k, v = _inputs(torch.float16, 1, m=3 if empty_k else 0, n=0 if empty_k else 3, kv_heads=1)
+    kw = {}
+
+    def meta(*lengths):
+        return torch.tensor(lengths, device="cuda", dtype=torch.int32)
+
+    if packed:
+        q, k, v = (x.flatten(0, 1) for x in (q, k, v))
+        kw.update(
+            cu_seqlens_q=meta(0, 2 if empty_k else 0), cu_seqlens_k=meta(0, 0 if empty_k else 2)
+        )
+    sink = torch.zeros(1, device="cuda")
+    kw.update(seqused_q=meta(int(empty_k)), seqused_k=meta(int(not empty_k)), learnable_sink=sink)
+    o, l = flash_attn_varlen_func(q, k, v, return_lse=True, **kw)
+    dq, dk, dv, ds = _flash_attn_bwd(
+        q,
+        k,
+        v,
+        o,
+        torch.zeros_like(o),
+        l,
+        dlse=torch.ones_like(l),
+        dq=torch.full_like(q, -77),
+        dk=torch.full_like(k, -77),
+        dv=torch.full_like(v, -77),
+        **kw,
+    )
+    if is_fake_mode():
+        return
+    assert ds.item() == int(empty_k)
+    for grad in (dq,) if empty_k else (dk, dv):
+        rows = grad.reshape(3, -1)
+        assert (rows[0] == 0).all() and (rows[1:] == -77).all()
+
+
+@cute.jit
+def _indexed_score(score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    i = seqlen_info.offset_q + utils.ssa_to_scalar(q_idx)
+    return score * utils.scalar_to_ssa(aux_tensors[0][i], cutlass.Float32)
+
+
+@cute.jit
+def _indexed_grad(grad, score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    i = seqlen_info.offset_q + utils.ssa_to_scalar(q_idx)
+    return grad * utils.scalar_to_ssa(aux_tensors[0][i], cutlass.Float32)
+
+
+@cute.jit
+def _indexed_mask(b, h, q, k, seqlen_info, aux_tensors):
+    i = seqlen_info.offset_q + utils.ssa_to_scalar(q)
+    lo = utils.scalar_to_ssa(aux_tensors[1][i, 0], cutlass.Int32)
+    hi = utils.scalar_to_ssa(aux_tensors[1][i, 1], cutlass.Int32)
+    return (k <= q) | ((k >= lo) & (k < hi))
+
+
+@maybe_fake_tensor_mode(FAKE)
+def test_packed_indexed_modifiers():
+    # Put bidirectional spans across both the M=64 and N=32 boundaries.
+    q, k, v = (x[0].requires_grad_() for x in _inputs(torch.bfloat16, 3, 194, 194, kv_heads=1))
+    cu = torch.tensor([0, 65, 194], device="cuda", dtype=torch.int32)
+    gain = torch.linspace(0.25, 1.25, len(q), device="cuda")
+    spans = torch.zeros((len(q), 2), device="cuda", dtype=torch.int32)
+    spans[:49, 1] = 49
+    spans[65 + 52 : 65 + 118, 0] = 52
+    spans[65 + 52 : 65 + 118, 1] = 118
+    o, l = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu,
+        cu_seqlens_k=cu,
+        max_seqlen_q=129,
+        max_seqlen_k=129,
+        causal=True,
+        mask_mod=_indexed_mask,
+        score_mod=_indexed_score,
+        score_mod_bwd=_indexed_grad,
+        aux_tensors=[gain, spans],
+        return_lse=True,
+    )
+    do = torch.randn_like(o)
+    grads = torch.autograd.grad(o, (q, k, v), do)
+    if is_fake_mode():
+        return
+    for start, end in [(0, 65), (65, 194)]:
+        sl = slice(start, end)
+        x, y, z = (t[sl].detach().float().requires_grad_() for t in (q, k, v))
+        s = x.transpose(0, 1) @ y.transpose(0, 1).transpose(1, 2) / math.sqrt(512)
+        j = torch.arange(end - start, device="cuda")
+        valid = (j <= j[:, None]) | ((j >= spans[sl, 0, None]) & (j < spans[sl, 1, None]))
+        s = (s * gain[sl, None]).masked_fill(~valid, -torch.inf)
+        ref = (s.softmax(-1) @ z.transpose(0, 1)).transpose(0, 1)
+        _check(o[sl], l[:, sl], (ref, s.logsumexp(-1)))
+        for a, b in zip(grads, torch.autograd.grad(ref, (x, y, z), do[sl].float())):
+            _check_grad(a[sl], b, q.dtype)
+
+
+@cute.jit
+def _inv_score(score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return -1.0 / score
+
+
+@cute.jit
+def _inv_score_bwd(grad, score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return grad / (score * score)
+
+
+@maybe_fake_tensor_mode(FAKE)
+def test_singular_score_mod_bwd_masked_zeros():
+    torch.manual_seed(7)
+    q = torch.rand(1, 33, 2, 512, device="cuda", dtype=torch.bfloat16) + 0.5
+    k = torch.rand(1, 33, 1, 512, device="cuda", dtype=torch.bfloat16) + 0.5
+    v = torch.randn(1, 33, 1, 512, device="cuda", dtype=torch.bfloat16)
+    if not is_fake_mode():
+        # Orthogonal support on (q < 20, k = 20): exact S = 0 on masked entries (0 / 0 = NaN in
+        # _inv_score_bwd), while all visible pairs (k <= q) sum >= 256 positive random features.
+        q[:, :20, :, 256:] = 0.0
+        k[:, 20, :, :256] = 0.0
+    q.requires_grad_(True)
+    k.requires_grad_(True)
+    v.requires_grad_(True)
+    o, _ = flash_attn_func(
+        q,
+        k,
+        v,
+        causal=True,
+        score_mod=_inv_score,
+        score_mod_bwd=_inv_score_bwd,
+        return_lse=True,
+    )
+    do = torch.randn_like(o)
+    dq, dk, dv = torch.autograd.grad(o, (q, k, v), do)
+    if is_fake_mode():
+        return
+    assert torch.isfinite(dq).all() and torch.isfinite(dk).all() and torch.isfinite(dv).all()
+    qf, kf, vf = (t[0].detach().float().requires_grad_(True) for t in (q, k, v))
+    s = (qf.transpose(0, 1) @ kf.repeat_interleave(2, 1).transpose(0, 1).transpose(1, 2)) / math.sqrt(512)
+    idx = torch.arange(33, device="cuda")
+    valid = idx[None, :] <= idx[:, None]
+    s_mod = torch.where(valid, -1.0 / s.clamp_min(1e-6), -torch.inf)
+    ref = (s_mod.softmax(-1) @ vf.repeat_interleave(2, 1).transpose(0, 1)).transpose(0, 1)
+    for act, exp in zip((dq[0], dk[0], dv[0]), torch.autograd.grad(ref, (qf, kf, vf), do[0].float())):
+        _check_grad(act, exp, q.dtype)

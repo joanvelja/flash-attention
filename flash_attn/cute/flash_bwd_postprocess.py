@@ -80,6 +80,84 @@ def block_sum(val: Float32, sScratch: cute.Tensor, num_threads: cutlass.Constexp
     return total
 
 
+@cute.jit
+def reduce_padded_sink(
+    sink_tensors,
+    mCuSeqlensQ,
+    mSeqUsedQ,
+    sink_head_idx,
+    tidx,
+    scratch,
+    tile_m: cutlass.Constexpr[int],
+    num_threads: cutlass.Constexpr[int],
+):
+    mdPsum, mLSE, mLearnableSink, mdSink = sink_tensors
+    sink_sum = Float32(0.0)
+    num_batch = mLSE.shape[0] if const_expr(mCuSeqlensQ is None) else mCuSeqlensQ.shape[0] - 1
+    sink_val = Float32(mLearnableSink[sink_head_idx])
+    sink_batch = 0
+    while sink_batch < num_batch:
+        sink_seqlen = SeqlenInfoQK.create(
+            sink_batch,
+            mLSE.shape[-1],
+            0,
+            mCuSeqlensQ=mCuSeqlensQ,
+            mSeqUsedQ=mSeqUsedQ,
+            tile_m=tile_m,
+        )
+        sink_row = tidx
+        while sink_row < sink_seqlen.seqlen_q:
+            if const_expr(mCuSeqlensQ is None):
+                dpsum_val = mdPsum[sink_batch, sink_head_idx, sink_row]
+                lse_val = mLSE[sink_batch, sink_head_idx, sink_row]
+            else:
+                dpsum_val = mdPsum[sink_head_idx, sink_seqlen.padded_offset_q + sink_row]
+                lse_val = mLSE[sink_head_idx, sink_seqlen.offset_q + sink_row]
+            sink_sum += dsink_row_term(sink_val, Float32(lse_val), Float32(dpsum_val))
+            sink_row += num_threads
+        sink_batch += 1
+
+    sink_sum = block_sum(sink_sum, scratch, num_threads)
+    if tidx == 0:
+        mdSink[sink_head_idx] = sink_sum.to(mdSink.element_type)
+
+
+class PaddedDSinkReduceKernel:
+    """One CTA per head for split dQ, using the same padded rows as preprocess."""
+
+    num_threads = 256
+
+    def __init__(self, tile_m):
+        self.tile_m = tile_m
+
+    @cute.jit
+    def __call__(self, dpsum, lse, sink, dsink, cu, used, stream: cuda.CUstream = None):
+        self.kernel(LearnableSinkBwdTensors(dpsum, lse, sink, dsink), cu, used).launch(
+            grid=[sink.shape[0], 1, 1], block=[self.num_threads, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        tensors: LearnableSinkBwdTensors,
+        cu: Optional[cute.Tensor],
+        used: Optional[cute.Tensor],
+    ):
+        scratch = SmemAllocator().allocate_tensor(
+            Float32, cute.make_layout(self.num_threads // cute.arch.WARP_SIZE), byte_alignment=4
+        )
+        reduce_padded_sink(
+            tensors,
+            cu,
+            used,
+            cute.arch.block_idx()[0],
+            cute.arch.thread_idx()[0],
+            scratch,
+            self.tile_m,
+            self.num_threads,
+        )
+
+
 class DSinkReduceKernel:
     """Standalone dsink reduction for backward passes without a dQ postprocess kernel.
 
@@ -335,8 +413,15 @@ class FlashAttentionBackwardPostprocess:
 
         num_copy_elems = 128 // self.dtype.width
         threads_per_row = math.gcd(128, self.tile_hdim) // num_copy_elems
+        # Keep the SM90 copy's row tile inside the MMA tile when 3 MMA warp groups
+        # launch more threads than tile_m * threads_per_row can map to distinct rows.
+        self.num_gmem_threads = (
+            math.gcd(self.num_threads, self.tile_m * threads_per_row)
+            if self.arch // 10 == 9
+            else self.num_threads
+        )
         self.gmem_tiled_copy_dQ = copy_utils.tiled_copy_2d(
-            self.dtype, threads_per_row, self.num_threads, num_copy_elems
+            self.dtype, threads_per_row, self.num_gmem_threads, num_copy_elems
         )
         # ///////////////////////////////////////////////////////////////////////////////
         # Shared memory layout: dQ
@@ -544,38 +629,16 @@ class FlashAttentionBackwardPostprocess:
                 else block_x < mdSink.shape[0] and block_y == 0 and block_z == 0
             )
             if reduce_sink:
-                sink_sum = Float32(0.0)
-                num_batch = (
-                    mdQ.shape[0] if const_expr(mCuSeqlensQ is None) else mCuSeqlensQ.shape[0] - 1
+                reduce_padded_sink(
+                    sink_tensors,
+                    mCuSeqlensQ,
+                    mSeqUsedQ,
+                    sink_head_idx,
+                    tidx,
+                    sdQaccum_flat,
+                    self.tile_m * self.cluster_size,
+                    self.num_threads,
                 )
-                sink_val = Float32(mLearnableSink[sink_head_idx])
-                sink_batch = 0
-                while sink_batch < num_batch:
-                    sink_seqlen = SeqlenInfoQK.create(
-                        sink_batch,
-                        mdQ.shape[1],
-                        0,
-                        mCuSeqlensQ=mCuSeqlensQ,
-                        mSeqUsedQ=mSeqUsedQ,
-                        tile_m=self.tile_m * self.cluster_size,
-                    )
-                    sink_row = tidx
-                    while sink_row < sink_seqlen.seqlen_q:
-                        if const_expr(mCuSeqlensQ is None):
-                            dpsum_val = mdPsum[sink_batch, sink_head_idx, sink_row]
-                            lse_val = mLSE[sink_batch, sink_head_idx, sink_row]
-                        else:
-                            dpsum_val = mdPsum[
-                                sink_head_idx, sink_seqlen.padded_offset_q + sink_row
-                            ]
-                            lse_val = mLSE[sink_head_idx, sink_seqlen.offset_q + sink_row]
-                        sink_sum += dsink_row_term(sink_val, Float32(lse_val), Float32(dpsum_val))
-                        sink_row += self.num_threads
-                    sink_batch += 1
-
-                sink_sum = block_sum(sink_sum, sdQaccum_flat, self.num_threads)
-                if tidx == 0:
-                    mdSink[sink_head_idx] = sink_sum.to(mdSink.element_type)
 
         if work_tile.is_valid_tile:
             # ///////////////////////////////////////////////////////////////////////////////
@@ -754,21 +817,25 @@ class FlashAttentionBackwardPostprocess:
 
             # Step 4: Copy dQ from smem to register to prepare for coalesced write to gmem
             cute.arch.barrier()  # make sure all smem stores are done
-            gmem_thr_copy_dQ = gmem_tiled_copy_dQ.get_slice(tidx)
-            tdQgdQ = gmem_thr_copy_dQ.partition_S(gdQ)
-            tdQsdQ = gmem_thr_copy_dQ.partition_D(sdQ)
-            tdQrdQ = cute.make_fragment_like(tdQsdQ, self.dtype)
-            # TODO: check OOB when reading from smem if kBlockM isn't evenly tiled
-            cute.autovec_copy(tdQsdQ, tdQrdQ)
+            if (
+                const_expr(self.num_gmem_threads == self.num_threads)
+                or tidx < self.num_gmem_threads
+            ):
+                gmem_thr_copy_dQ = gmem_tiled_copy_dQ.get_slice(tidx)
+                tdQgdQ = gmem_thr_copy_dQ.partition_S(gdQ)
+                tdQsdQ = gmem_thr_copy_dQ.partition_D(sdQ)
+                tdQrdQ = cute.make_fragment_like(tdQsdQ, self.dtype)
+                # TODO: check OOB when reading from smem if kBlockM isn't evenly tiled
+                cute.autovec_copy(tdQsdQ, tdQrdQ)
 
-            # Step 5: Copy dQ from register to gmem
-            tdQcdQ = gmem_thr_copy_dQ.partition_S(cdQ)
-            tdQpdQ = utils.predicate_k(tdQcdQ, limit=head_dim)
-            for rest_m in cutlass.range(cute.size(tdQrdQ.shape[1]), unroll_full=True):
-                if tdQcdQ[0, rest_m, 0][0] < seqlen_q - m_block * self.tile_m:
-                    cute.copy(
-                        gmem_tiled_copy_dQ,
-                        tdQrdQ[None, rest_m, None],
-                        tdQgdQ[None, rest_m, None],
-                        pred=tdQpdQ[None, rest_m, None],
-                    )
+                # Step 5: Copy dQ from register to gmem
+                tdQcdQ = gmem_thr_copy_dQ.partition_S(cdQ)
+                tdQpdQ = utils.predicate_k(tdQcdQ, limit=head_dim)
+                for rest_m in cutlass.range(cute.size(tdQrdQ.shape[1]), unroll_full=True):
+                    if tdQcdQ[0, rest_m, 0][0] < seqlen_q - m_block * self.tile_m:
+                        cute.copy(
+                            gmem_tiled_copy_dQ,
+                            tdQrdQ[None, rest_m, None],
+                            tdQgdQ[None, rest_m, None],
+                            pred=tdQpdQ[None, rest_m, None],
+                        )

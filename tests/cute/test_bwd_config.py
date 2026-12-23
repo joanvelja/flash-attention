@@ -12,6 +12,7 @@ from flash_attn.cute.config import (
     config_kv_subtile_factor,
     select_bwd_config,
     select_bwd_fold,
+    sm90_bwd_smem_bytes,
     validate_bwd_config,
 )
 
@@ -863,3 +864,21 @@ def test_cross_compiled_gqa_backward_needs_num_sms_only_to_pack(
                 q, k, v, out, torch.empty_like(out), lse, score_mod=score_mod,
                 score_mod_bwd=score_mod,
             )
+
+
+@pytest.mark.parametrize("g", [1, 3, 8])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_sm90_hd512_split(g, deterministic):
+    inputs = make_inputs(
+        device_arch=90, head_dim=512, head_dim_v=512, num_heads=4 * g,
+        num_heads_kv=4, deterministic=deterministic,
+    )
+    config = select_bwd_config(inputs)
+    assert (config.tile_m, config.tile_n, config.num_threads) == (64, 32, 384)
+    assert (config.num_stages_Q, config.num_stages_dO, config.num_stages_PdS) == (1, 1, 2)
+    assert sm90_bwd_smem_bytes(config, 512, 512) == 209 * 1024
+    for change in (dict(tile_n=64), dict(num_stages_PdS=1), dict(dKV_swapAB=False)):
+        with pytest.raises(ValueError, match="split backward"):
+            validate_bwd_config(replace(config, **change), inputs)
+    with pytest.raises(ValueError, match="block sparsity"):
+        select_bwd_config(inputs._replace(use_block_sparsity=True))
