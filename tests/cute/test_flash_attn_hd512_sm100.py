@@ -1350,3 +1350,81 @@ def test_mla_hdim64_gqa_decode_kb64(
     err = (out.float() - o_ref).abs().max() / o_ref.abs().max().clamp_min(1e-6)
     assert err.item() < 0.02, f"O relative error {err.item():.2e}"
     assert (lse - lse_ref).abs().max().item() < 1e-3
+
+
+@_requires_hd512_backward
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_backward_edge_contracts():
+    """Reject non-positive softmax_scale, respect logical rows on physically empty K with
+    learnable_sink + dlse, and preserve caller-owned inactive rows under seqused."""
+    q = torch.randn(1, 32, 4, 512, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 32, 2, 512, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    for bad_scale in (0.0, -0.25):
+        with pytest.raises(ValueError, match="softmax_scale > 0"):
+            flash_attn_func(q, k, v, softmax_scale=bad_scale)
+        out0 = torch.zeros_like(q)
+        lse0 = torch.zeros((1, 4, 32), device="cuda", dtype=torch.float32)
+        with pytest.raises(ValueError, match="softmax_scale > 0"):
+            fa_interface._flash_attn_bwd(
+                q, k, v, out0, torch.zeros_like(q), lse0, softmax_scale=bad_scale
+            )
+
+    if is_fake_mode():
+        return
+
+    # Physically empty K with seqused_q + NaN-padded dlse and preallocated dq sentinel
+    q_e = torch.randn(1, 3, 2, 512, device="cuda", dtype=torch.bfloat16)
+    k_e = torch.empty((1, 0, 1, 512), device="cuda", dtype=torch.bfloat16)
+    v_e = torch.empty_like(k_e)
+    used_q = _i32([1])
+    sink = torch.tensor([1.5, -0.5], device="cuda", dtype=torch.float32)
+    out_e, lse_e = fa_interface._flash_attn_fwd(
+        q_e, k_e, v_e, seqused_q=used_q, learnable_sink=sink, return_lse=True
+    )[:2]
+    dlse_e = torch.tensor([[[1.25, math.nan, math.nan], [-0.75, math.nan, math.nan]]], device="cuda")
+    dq_pre = torch.full_like(q_e, 7.0)
+    dq_res, dk_res, dv_res, dsink_res = fa_interface._flash_attn_bwd(
+        q_e,
+        k_e,
+        v_e,
+        out_e,
+        torch.zeros_like(out_e),
+        lse_e,
+        dq=dq_pre,
+        seqused_q=used_q,
+        learnable_sink=sink,
+        dlse=dlse_e,
+    )
+    assert (dq_res[:, :1] == 0).all() and (dq_res[:, 1:] == 7.0).all()
+    assert dk_res.numel() == 0 and dv_res.numel() == 0
+    torch.testing.assert_close(dsink_res, torch.tensor([1.25, -0.75], device="cuda"))
+
+    # Non-empty backward with preallocated dq/dk/dv preserves caller sentinels outside seqused
+    q_s = torch.randn(1, 64, 4, 512, device="cuda", dtype=torch.bfloat16)
+    k_s = torch.randn(1, 64, 2, 512, device="cuda", dtype=torch.bfloat16)
+    v_s = torch.randn_like(k_s)
+    sq_used, sk_used = _i32([19]), _i32([23])
+    out_s, lse_s = fa_interface._flash_attn_fwd(
+        q_s, k_s, v_s, seqused_q=sq_used, seqused_k=sk_used, return_lse=True
+    )[:2]
+    dq_buf = torch.full_like(q_s, -3.5)
+    dk_buf = torch.full_like(k_s, -4.5)
+    dv_buf = torch.full_like(v_s, -5.5)
+    fa_interface._flash_attn_bwd(
+        q_s,
+        k_s,
+        v_s,
+        out_s,
+        torch.randn_like(out_s),
+        lse_s,
+        dq=dq_buf,
+        dk=dk_buf,
+        dv=dv_buf,
+        seqused_q=sq_used,
+        seqused_k=sk_used,
+    )
+    assert (dq_buf[:, 19:] == -3.5).all()
+    assert (dk_buf[:, 23:] == -4.5).all()
+    assert (dv_buf[:, 23:] == -5.5).all()
+

@@ -860,6 +860,9 @@ def _flash_attn_fwd(
     alignment = 16 // v.element_size()
     if arch // 10 not in [8, 12]:
         _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
+        if arch // 10 in [10, 11] and qv is None and head_dim == head_dim_v == 512:
+            if softmax_scale is not None and not softmax_scale > 0:
+                raise ValueError("SM100 head_dim=512 requires softmax_scale > 0")
         if qv is None and head_dim_v == 512 and head_dim != head_dim_v:
             raise ValueError(
                 f"Asymmetric head_dim={head_dim}, head_dim_v=512 requires qv (MLA); "
@@ -2489,11 +2492,34 @@ def _flash_attn_bwd(
         assert arch // 10 in [9, 10, 11], "Learnable sink backward is supported on SM90 and SM100/SM110"
         assert lse is not None, "learnable_sink backward requires LSE"
     if q.numel() == 0 or k.numel() == 0:
-        dq = torch.zeros_like(q) if dq is None else dq.zero_()
-        dk = torch.zeros_like(k) if dk is None else dk.zero_()
-        dv = torch.zeros_like(v) if dv is None else dv.zero_()
+        # Match the normal path even when a whole operand is empty. Caller-owned
+        # padding is outside the store domain and must not contribute to dSink.
+        def valid_rows(x, cu, used):
+            if x.numel() == 0 or (cu is None and used is None) or fake_mode:
+                return None
+            rows = torch.arange(x.shape[-3], device=x.device, dtype=torch.int32)
+            if cu is None:
+                return rows < used[:, None]
+            valid = rows < cu[-1]
+            if used is not None and len(used):
+                batch = torch.searchsorted(cu[1:], rows, right=True).clamp_max(len(used) - 1)
+                valid = valid & (rows - cu[batch] < used[batch])
+            return valid
+
+        def zero_grad(x, grad, valid):
+            if grad is None:
+                return torch.zeros_like(x)
+            return grad.zero_() if valid is None else grad.masked_fill_(valid[..., None, None], 0)
+
+        q_valid = valid_rows(q, cu_seqlens_q, seqused_q)
+        k_valid = valid_rows(k, cu_seqlens_k, seqused_k)
+        dq = zero_grad(q, dq, q_valid)
+        dk = zero_grad(k, dk, k_valid)
+        dv = zero_grad(v, dv, k_valid)
         if learnable_sink is None:
             return dq, dk, dv
+        if dlse is not None and q_valid is not None:
+            dlse = dlse.masked_fill(~q_valid.unsqueeze(-2), 0)
         dsink = (
             dlse.sum(dim=(0, 2) if dlse.ndim == 3 else 1).to(learnable_sink.dtype)
             if dlse is not None
@@ -2503,6 +2529,14 @@ def _flash_attn_bwd(
     num_head, head_dim = q.shape[-2:]
     num_head_kv = k.shape[-2]
     head_dim_v = v.shape[-1]
+
+    if (
+        arch in (100, 103)
+        and head_dim == head_dim_v == 512
+        and softmax_scale is not None
+        and not softmax_scale > 0
+    ):
+        raise ValueError("SM100 head_dim=512 requires softmax_scale > 0")
 
     window_size = [window_size_left, window_size_right]
     causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
@@ -2695,17 +2729,20 @@ def _flash_attn_bwd(
     device = q.device
     out_torch_dtype = q.dtype
 
-    if dq is None:
+    dq_supplied = dq is not None
+    if not dq_supplied:
         dq = torch.empty_like(q)
     else:
         _validate_tensor(dq, "dq", q.shape, out_torch_dtype, device)
 
-    if dk is None:
+    dk_supplied = dk is not None
+    if not dk_supplied:
         dk = torch.empty_like(k)
     else:
         _validate_tensor(dk, "dk", k.shape, out_torch_dtype, device)
 
-    if dv is None:
+    dv_supplied = dv is not None
+    if not dv_supplied:
         dv = torch.empty_like(v)
     else:
         _validate_tensor(dv, "dv", v.shape, out_torch_dtype, device)
@@ -2966,11 +3003,13 @@ def _flash_attn_bwd(
             )
             _flash_attn_bwd.compile_cache[compile_key] = compiled
         if not fake_mode:
-            if seqused_q is not None:
+            if not dq_supplied and (seqused_q is not None or cu_seqlens_q is not None):
                 dq.zero_()
-            if seqused_k is not None:
-                dk.zero_()
-                dv.zero_()
+            if seqused_k is not None or cu_seqlens_k is not None:
+                if not dk_supplied:
+                    dk.zero_()
+                if not dv_supplied:
+                    dv.zero_()
             compiled(
                 *(x.detach() for x in tensors),
                 softmax_scale,
