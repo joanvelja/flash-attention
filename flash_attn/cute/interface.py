@@ -1043,6 +1043,7 @@ def _flash_attn_fwd(
     # hash score and mask mods for compile cache
     score_mod_hash = utils.hash_callable(score_mod) if score_mod is not None else False
     mask_mod_hash = utils.hash_callable(mask_mod) if mask_mod is not None else False
+    prescale_scores = arch // 10 == 9 and score_mod is None and softmax_scale <= 0.0
 
     if use_block_sparsity:
         assert qv is None, "block sparsity is not supported with qv"
@@ -1379,6 +1380,7 @@ def _flash_attn_fwd(
         disable_sparse_kv_bitmask,
         fa_logging.get_fa_log_level(),
         tensormap_workspace is not None,
+        prescale_scores,
     )
 
     if qk_blockscaled:
@@ -1509,6 +1511,7 @@ def _flash_attn_fwd(
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
                 registers=config.registers,
+                prescale_scores=prescale_scores,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
@@ -2824,6 +2827,7 @@ def _flash_attn_bwd(
     score_mod_hash = utils.hash_callable(score_mod) if score_mod else False
     score_mod_bwd_hash = utils.hash_callable(score_mod_bwd) if score_mod_bwd else False
     mask_mod_hash = utils.hash_callable(mask_mod) if mask_mod else False
+    prescale_scores = arch // 10 == 9 and score_mod is None and softmax_scale <= 0.0
     num_aux_tensors = len(aux_tensors) if aux_tensors else 0
     aux_tensor_metadata = get_aux_tensor_metadata(aux_tensors) if aux_tensors is not None else None
     aux_scalar_metadata = tuple(type(s) for s in aux_scalars) if aux_scalars is not None else None
@@ -2920,7 +2924,7 @@ def _flash_attn_bwd(
             + (4 if cu_seqlens_q is not None or seqused_q is not None else 0)
         )
         bwd_tensormap_workspace = torch.empty((n_ctas, n_desc, 16), dtype=torch.int64, device=device)
-    compile_key = compile_key + (bwd_tensormap_workspace is not None,)
+    compile_key = compile_key + (bwd_tensormap_workspace is not None, prescale_scores)
     compiled_bwd = _flash_attn_bwd.compile_cache.get(compile_key)
     if compiled_bwd is None:
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -3002,6 +3006,7 @@ def _flash_attn_bwd(
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 dQ_single_wg=config.dQ_single_wg,
+                prescale_scores=prescale_scores,
                 spt=config.spt,
                 registers=config.registers,
             )

@@ -271,16 +271,18 @@ def create_softcap_scoremod_bwd(softcap_val):
 LOG2_E = math.log2(math.e)
 
 
-def compute_softmax_scale_log2(softmax_scale, score_mod):
+def compute_softmax_scale_log2(softmax_scale, score_mod, prescale_scores: bool = False):
     """Compute softmax_scale_log2 and adjusted softmax_scale based on whether score_mod is used.
 
-    When score_mod is None, fold the log2(e) factor into softmax_scale_log2 and set softmax_scale
-    to None. When score_mod is present, keep softmax_scale separate so it can be applied before
-    the score_mod, and set softmax_scale_log2 to just the change-of-base constant.
+    When score_mod is None and prescale_scores is False, fold the log2(e) factor into
+    softmax_scale_log2 and set softmax_scale to None. When score_mod is present or
+    prescale_scores is True (e.g. softmax_scale <= 0, where post-mask scaling would turn
+    masked -inf into NaN/+inf and invert row_max), keep softmax_scale separate so it is
+    applied before masking, and set softmax_scale_log2 to just the change-of-base constant.
 
     Returns (softmax_scale_log2, softmax_scale).
     """
-    if const_expr(score_mod is None):
+    if const_expr(score_mod is None and not prescale_scores):
         return softmax_scale * LOG2_E, None
     else:
         return LOG2_E, softmax_scale

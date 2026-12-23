@@ -61,6 +61,7 @@ class FlashAttentionForwardBase:
         has_aux_tensors: bool = False,
         q_subtile_factor: int = 1,
         kv_subtile_factor: int = 1,
+        prescale_scores: bool = False,
     ):
         """Initializes the configuration for a flash attention kernel.
 
@@ -104,6 +105,7 @@ class FlashAttentionForwardBase:
         self.Q_in_regs = Q_in_regs
         self.score_mod = score_mod
         self.mask_mod = mask_mod
+        self.prescale_scores = prescale_scores
         self.qk_acc_dtype = Float32
         self.score_vec_size: cutlass.Constexpr = getattr(
             score_mod, "__vec_size__", 1 if cutlass.const_expr(has_aux_tensors) else 2

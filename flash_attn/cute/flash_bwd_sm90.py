@@ -76,6 +76,7 @@ class FlashAttentionBackwardSm90:
         has_aux_tensors: cutlass.Constexpr = False,
         q_subtile_factor: cutlass.Constexpr[int] = 1,
         dQ_single_wg: bool = False,
+        prescale_scores: cutlass.Constexpr[bool] = False,
         *,
         hdim_multiple_of: int,
         spt: bool,
@@ -134,6 +135,7 @@ class FlashAttentionBackwardSm90:
         self.score_mod = score_mod
         self.score_mod_bwd = score_mod_bwd
         self.mask_mod = mask_mod
+        self.prescale_scores = prescale_scores
         self.has_aux_tensors = has_aux_tensors
         self.q_subtile_factor = q_subtile_factor
         if cutlass.const_expr(has_aux_tensors):
@@ -562,7 +564,7 @@ class FlashAttentionBackwardSm90:
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
 
         LOG2_E = math.log2(math.e)
-        if const_expr(self.score_mod is None):
+        if const_expr(self.score_mod is None and not self.prescale_scores):
             softmax_scale_log2 = softmax_scale * LOG2_E
         else:
             softmax_scale_log2 = LOG2_E
@@ -1381,6 +1383,7 @@ class FlashAttentionBackwardSm90:
             tLSEsdPsum=tLSEsdPsum,
             tdQsdQaccum=tdQsdQaccum,
             softmax_scale_log2=softmax_scale_log2,
+            softmax_scale=softmax_scale,
             PdS_barrier=PdS_barrier,
             # acc_dV=acc_dV,
             # acc_dK=acc_dK,
@@ -1602,6 +1605,7 @@ class FlashAttentionBackwardSm90:
         tLSEsdPsum: cute.Tensor,
         tdQsdQaccum: Optional[cute.Tensor],
         softmax_scale_log2: Float32,
+        softmax_scale: Float32,
         PdS_barrier: cutlass.pipeline.NamedBarrier,
         is_dQ_wg: cutlass.Constexpr[bool] = True,
         mask_fn: Optional[Callable] = None,
@@ -1632,6 +1636,8 @@ class FlashAttentionBackwardSm90:
 
         if const_expr(self.score_mod is not None):
             score_mod_fn(acc_S, m_block=m_block)
+        elif const_expr(self.prescale_scores):
+            acc_S.store(acc_S.load() * softmax_scale)
 
         # (3) [Pointwise 1] P = exp(S - LSE)
         if cutlass.const_expr(mask_fn is not None):

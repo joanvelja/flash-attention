@@ -377,7 +377,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         tile_sched_params = TileScheduler.to_underlying_arguments(tile_sched_args)
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
         softmax_scale_log2, softmax_scale = utils.compute_softmax_scale_log2(
-            softmax_scale, self.score_mod
+            softmax_scale, self.score_mod, self.prescale_scores
         )
         window_size_left = Int32(window_size_left) if window_size_left is not None else None
         window_size_right = Int32(window_size_right) if window_size_right is not None else None
@@ -1374,6 +1374,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         # Apply score modification if present
         if const_expr(score_mod_fn is not None):
             score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+        elif const_expr(self.prescale_scores):
+            acc_S.store(acc_S.load() * softmax.softmax_scale)
 
         # Apply mask; mask_seqlen always True for first block
         # Caveat: if full block further right than mask block, seqlen masking is redundant;
@@ -1457,6 +1459,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         # handle score mods and masking
         if const_expr(score_mod_fn is not None):
             score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+        elif const_expr(self.prescale_scores):
+            acc_S.store(acc_S.load() * softmax.softmax_scale)
         if const_expr(mask_fn is not None):
             mask_fn(acc_S=acc_S, n_block=n_block)
 
@@ -1527,6 +1531,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         # handle score mods and masking
         if const_expr(score_mod_fn is not None):
             score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+        elif const_expr(self.prescale_scores):
+            acc_S.store(acc_S.load() * softmax.softmax_scale)
         if const_expr(mask_fn is not None):
             mask_fn(acc_S=acc_S, n_block=n_block)
         # if cute.arch.thread_idx()[0] == 128: cute.print_tensor(layout_utils.reshape_acc_to_mn(acc_S))
