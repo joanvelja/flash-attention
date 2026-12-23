@@ -305,14 +305,11 @@ class FlashAttentionBackwardHd512Sm100:
         cute.arch.inline_ptx("tcgen05.fence::after_thread_sync;", read_only_args=[])
 
     @cute.jit
-    def _product(
+    def _stream(
         self,
         is_grad: cutlass.Constexpr,
         mma,
-        a,
         b,
-        acc,
-        zero,
         atom,
         src,
         desc,
@@ -321,8 +318,6 @@ class FlashAttentionBackwardHd512Sm100:
         offset,
         block,
         load_bar,
-        mma_bar,
-        phase,
         rank,
     ):
         # Both CTA-group TMA transactions complete against rank zero's mbarrier.
@@ -339,16 +334,21 @@ class FlashAttentionBackwardHd512Sm100:
                     )
             else:
                 self._load(atom, src, desc, b, thr, head, batch, offset, block, load_bar, False)
-            if rank == 0:
-                cute.arch.mbarrier_wait(load_bar, phase ^ 1)
-                cute.arch.inline_ptx("tcgen05.fence::after_thread_sync;", read_only_args=[])
-                if const_expr(is_grad):
-                    for j in cutlass.range_constexpr(2):
-                        self._issue(mma, acc[j], a, b[j], zero)
-                else:
-                    self._issue(mma, acc, a, b, True)
-                with cute.arch.elect_one():
-                    tcgen05.commit(mma_bar, 3, self.group)
+
+    @cute.jit
+    def _product(
+        self, is_grad: cutlass.Constexpr, mma, a, b, acc, zero, load_bar, mma_bar, phase, rank
+    ):
+        if cute.arch.warp_idx() == 0 and rank == 0:
+            cute.arch.mbarrier_wait(load_bar, phase ^ 1)
+            cute.arch.inline_ptx("tcgen05.fence::after_thread_sync;", read_only_args=[])
+            if const_expr(is_grad):
+                for j in cutlass.range_constexpr(2):
+                    self._issue(mma, acc[j], a, b[j], zero)
+            else:
+                self._issue(mma, acc, a, b, True)
+            with cute.arch.elect_one():
+                tcgen05.commit(mma_bar, 3, self.group)
         cute.arch.mbarrier_wait(mma_bar, phase)
         cute.arch.inline_ptx("tcgen05.fence::after_thread_sync;", read_only_args=[])
         # A warp cannot rearm the single-stage barrier before every local
@@ -683,13 +683,10 @@ class FlashAttentionBackwardHd512Sm100:
                     tail = self._read(parked)
                     self._sync()
                 for i in cutlass.range_constexpr(2):
-                    self._product(
+                    self._stream(
                         False,
                         score,
-                        (sa, sb)[i],
                         sx,
-                        (s_bank, dp_bank)[i],
-                        True,
                         atoms[2 + i],
                         maps[2 + i],
                         desc[2 + i],
@@ -698,10 +695,38 @@ class FlashAttentionBackwardHd512Sm100:
                         other_offset,
                         stream_block,
                         load_bar,
+                        rank,
+                    )
+                    self._product(
+                        False,
+                        score,
+                        (sa, sb)[i],
+                        sx,
+                        (s_bank, dp_bank)[i],
+                        True,
+                        load_bar,
                         mma_bar,
                         phase ^ i,
                         rank,
                     )
+
+                # The dP commit released the B slot. Overlap the first gradient
+                # operand load with the TMEM reads and the P/dS computation.
+                first_grad = const_expr(4 if dq else 5)
+                self._stream(
+                    True,
+                    grad,
+                    bt,
+                    atoms[first_grad],
+                    maps[first_grad],
+                    desc[first_grad],
+                    batch,
+                    h,
+                    other_offset,
+                    stream_block,
+                    load_bar,
+                    rank,
+                )
                 s = self._read(self._bank(tmp + wg * (self.n // 4), self.n // 4))
                 dp = self._read(self._bank(tmp + self.n // 2 + wg * (self.n // 4), self.n // 4))
                 if const_expr(not dq):
@@ -732,22 +757,20 @@ class FlashAttentionBackwardHd512Sm100:
                 if const_expr(not dq):
                     dv_acc = tuple(self._bank(ptr + j * 128, 128) for j in range(2))
                     self._product(
+                        True, grad, sp, bt, dv_acc, step == 0, load_bar, mma_bar, phase, rank
+                    )
+                    self._stream(
                         True,
                         grad,
-                        sp,
                         bt,
-                        dv_acc,
-                        step == 0,
-                        atoms[5],
-                        maps[5],
-                        desc[5],
+                        atoms[4],
+                        maps[4],
+                        desc[4],
                         batch,
                         h,
                         other_offset,
                         stream_block,
                         load_bar,
-                        mma_bar,
-                        phase,
                         rank,
                     )
                 dk_ptr = ptr if const_expr(dq) else ptr + 256
@@ -759,13 +782,6 @@ class FlashAttentionBackwardHd512Sm100:
                     bt,
                     acc,
                     step == 0,
-                    atoms[4],
-                    maps[4],
-                    desc[4],
-                    batch,
-                    h,
-                    other_offset,
-                    stream_block,
                     load_bar,
                     mma_bar,
                     phase if const_expr(dq) else phase ^ 1,
