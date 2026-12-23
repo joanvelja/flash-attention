@@ -3926,7 +3926,7 @@ def _sm100_hd512_bwd_config(inputs: BwdHeuristicInputs, tile_m: int) -> BwdConfi
         tile_n=64,
         num_stages_Q=1,
         num_stages_dO=1,
-        num_threads=256,
+        num_threads=384,
         use_2cta_instrs=True,
         cluster_size=2,
         spt=False,

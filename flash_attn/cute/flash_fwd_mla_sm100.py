@@ -86,10 +86,14 @@ class FlashAttentionMLAForwardSm100:
         separate_kv: bool = False,
         mask_mod: Optional[Callable] = None,
         score_mod: Optional[Callable] = None,
+        prescale_scores: bool = False,
+        prefix_idx: Optional[int] = None,
     ):
         assert not (separate_kv and has_qk), "separate_kv requires has_qk=False"
         self.separate_kv = separate_kv
         self.score_mod = score_mod
+        self.prescale_scores = prescale_scores
+        self.prefix_idx = prefix_idx
         self.mask_mod = mask_mod
         self.mask_mod_vec_size = getattr(mask_mod, "__vec_size__", 1) if mask_mod is not None else 1
         self.is_causal = is_causal
@@ -803,7 +807,11 @@ class FlashAttentionMLAForwardSm100:
         )
 
         LOG2_E = math.log2(math.e)
-        softmax_scale_log2 = (softmax_scale * LOG2_E if const_expr(self.score_mod is None) else Float32(LOG2_E))
+        softmax_scale_log2 = (
+            softmax_scale * LOG2_E
+            if const_expr(self.score_mod is None and not self.prescale_scores)
+            else Float32(LOG2_E)
+        )
 
         # ==== Launch kernel ====
         self.kernel(
@@ -1089,6 +1097,11 @@ class FlashAttentionMLAForwardSm100:
             mCuSeqlensK=mCuSeqlensK,
             mSeqUsedQ=mSeqUsedQ,
             mSeqUsedK=mSeqUsedK,
+            mPrefixLen=(
+                aux_data.tensors[self.prefix_idx]
+                if const_expr(self.prefix_idx is not None)
+                else None
+            ),
         )
         AttentionMaskCls = partial(
             AttentionMask,
@@ -3005,6 +3018,8 @@ class FlashAttentionMLAForwardSm100:
             for i in cutlass.range_constexpr(cute.size(rBitmask)):
                 rBitmask[i] = sBitmask[bitmask_col_offset + i, consumer_state_bitmask.index]
 
+        if const_expr(self.prescale_scores):
+            tSrS_t2r.store(tSrS_t2r.load() * softmax.softmax_scale)
         if const_expr(self.score_mod is not None):
             batch, head, seqlen, aux_data = score_args
             # Layout B puts the two halves of each row in warps 0,1 and 2,3.

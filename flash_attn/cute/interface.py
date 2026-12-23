@@ -860,9 +860,6 @@ def _flash_attn_fwd(
     alignment = 16 // v.element_size()
     if arch // 10 not in [8, 12]:
         _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
-        if arch // 10 in [10, 11] and qv is None and head_dim == head_dim_v == 512:
-            if softmax_scale is not None and not softmax_scale > 0:
-                raise ValueError("SM100 head_dim=512 requires softmax_scale > 0")
         if qv is None and head_dim_v == 512 and head_dim != head_dim_v:
             raise ValueError(
                 f"Asymmetric head_dim={head_dim}, head_dim_v=512 requires qv (MLA); "
@@ -1022,8 +1019,11 @@ def _flash_attn_fwd(
     use_hd512 = arch // 10 in [10, 11] and qv is None and head_dim == 512 and head_dim_v == 512
     if use_hd512 and requires_grad and (arch not in (100, 103) or page_table is not None):
         raise ValueError("hd512 backward requires SM100/SM103 and unpaged K/V")
-    if use_hd512 and mask_mod is not None:
+    hd512_prefix_idx = (
         _hd512_prefix_index(mask_mod, aux_tensors, batch_size, device)
+        if use_hd512 and mask_mod is not None
+        else None
+    )
     if use_hd512 and local:
         mask_mod = utils.create_hd512_window_mask(window_size_left, window_size_right)
     use_hd512_2cta = use_hd512 and config.use_2cta_instrs
@@ -1064,6 +1064,7 @@ def _flash_attn_fwd(
     # hash score and mask mods for compile cache
     score_mod_hash = utils.hash_callable(score_mod) if score_mod is not None else False
     mask_mod_hash = utils.hash_callable(mask_mod) if mask_mod is not None else False
+    prescale_scores = use_hd512 and score_mod is None and softmax_scale <= 0.0
 
     if use_block_sparsity:
         assert qv is None, "block sparsity is not supported with qv"
@@ -1356,6 +1357,8 @@ def _flash_attn_fwd(
         causal,
         score_mod_hash,
         mask_mod_hash,
+        hd512_prefix_idx,
+        prescale_scores,
         use_block_sparsity,
         block_sparse_broadcast_pattern,
         tensor_broadcast_patterns,
@@ -1623,6 +1626,8 @@ def _flash_attn_fwd(
                     separate_kv=True,
                     mask_mod=mask_mod,
                     score_mod=score_mod,
+                    prescale_scores=prescale_scores,
+                    prefix_idx=hd512_prefix_idx,
                 )
             elif use_hd512:
                 fa_fwd = FlashAttentionForwardHd512Sm100(
@@ -1639,6 +1644,8 @@ def _flash_attn_fwd(
                     paged_kv_tma=paged_kv_tma,
                     mask_mod=mask_mod,
                     score_mod=score_mod,
+                    prescale_scores=prescale_scores,
+                    prefix_idx=hd512_prefix_idx,
                 )
             else:
                 fwd_cls = FlashAttentionForwardSm100
@@ -2529,14 +2536,6 @@ def _flash_attn_bwd(
     num_head, head_dim = q.shape[-2:]
     num_head_kv = k.shape[-2]
     head_dim_v = v.shape[-1]
-
-    if (
-        arch in (100, 103)
-        and head_dim == head_dim_v == 512
-        and softmax_scale is not None
-        and not softmax_scale > 0
-    ):
-        raise ValueError("SM100 head_dim=512 requires softmax_scale > 0")
 
     window_size = [window_size_left, window_size_right]
     causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
@@ -4368,10 +4367,10 @@ def flash_attn_func(
         an offset, e.g. (3, -2) selects [i - 3, i - 2] for sq = sk; a window may be empty.
         causal=True replaces the right side with 0 (it does not intersect with it).
         A mask_mod replaces both causal and window_size, in the forward and in the backward.
-        For SM100/SM103 hd512 backward, set mask_mod.__prefix_len_aux_idx__ = i only
-        if the mask on square sequences never keeps k >= max(q + 1, aux_tensors[i][b]).
+        For SM100/SM103 hd512 forward and backward, set mask_mod.__prefix_len_aux_idx__ = i
+        only if the mask on square sequences never keeps k >= max(q + 1, aux_tensors[i][b]).
         This optional int32 vector of prefix lengths permits skipping fully masked tiles.
-        Without the annotation, backward visits every tile for custom masks.
+        Without the annotation, custom masks visit every tile.
 
     block_sparse_tensors / block_sparse_tensors_bwd: in training (autograd backward),
         supplying only one direction's block lists without a mask_mod raises ValueError

@@ -1354,21 +1354,145 @@ def test_mla_hdim64_gqa_decode_kb64(
 
 @_requires_hd512_backward
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
-def test_hd512_backward_edge_contracts():
-    """Reject non-positive softmax_scale, respect logical rows on physically empty K with
-    learnable_sink + dlse, and preserve caller-owned inactive rows under seqused."""
-    q = torch.randn(1, 32, 4, 512, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(1, 32, 2, 512, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn_like(k)
-    for bad_scale in (0.0, -0.25):
-        with pytest.raises(ValueError, match="softmax_scale > 0"):
-            flash_attn_func(q, k, v, softmax_scale=bad_scale)
-        out0 = torch.zeros_like(q)
-        lse0 = torch.zeros((1, 4, 32), device="cuda", dtype=torch.float32)
-        with pytest.raises(ValueError, match="softmax_scale > 0"):
-            fa_interface._flash_attn_bwd(
-                q, k, v, out0, torch.zeros_like(q), lse0, softmax_scale=bad_scale
+def test_hd512_backward_edge_contracts(monkeypatch):
+    """Support non-positive softmax_scale and prefix pruning across forced 1CTA and 2CTA
+    forward + 2CTA backward, guard logical-empty KV indexed mask_mod callbacks, respect
+    logical rows on physically empty K with learnable_sink + dlse, and preserve caller-owned
+    inactive rows under seqused."""
+    torch.manual_seed(17)
+    monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_cuda12", False)
+    seen_configs, orig_get_fwd_config = [], fa_interface._get_fwd_config
+
+    def spy_fwd_config(*args, **kwargs):
+        res = orig_get_fwd_config(*args, **kwargs)
+        seen_configs.append(res[0])
+        return res
+
+    monkeypatch.setattr(fa_interface, "_get_fwd_config", spy_fwd_config)
+
+    import cutlass
+    from cutlass import cute
+    from flash_attn.cute import utils
+
+    @cute.jit
+    def k_indexed_prefix_mask(b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+        p = utils.scalar_to_ssa(aux_tensors[0][utils.ssa_to_scalar(b)], cutlass.Int32)
+        allow_k = utils.scalar_to_ssa(aux_tensors[1][utils.ssa_to_scalar(kv_idx)], cutlass.Int32)
+        return ((kv_idx <= q_idx) | (kv_idx < p)) & (allow_k != cutlass.Int32(0))
+
+    k_indexed_prefix_mask.__vec_size__ = 1
+    k_indexed_prefix_mask.__prefix_len_aux_idx__ = 0
+
+    s_len = 193
+    q = torch.randn(1, s_len, 4, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, s_len, 2, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(1, s_len, 2, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    sink_s = torch.tensor([0.75, -0.5, 1.25, 0.0], device="cuda", dtype=torch.float32, requires_grad=True)
+    do = torch.randn_like(q)
+    dl = torch.randn(1, 4, s_len, device="cuda", dtype=torch.float32)
+    prefix_mask = _make_prefix_mask_mod()
+
+    for force_1cta in (False, True):
+        for nonpos_scale in (0.0, -1.0 / math.sqrt(512)):
+            monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", force_1cta)
+            out, lse = flash_attn_func(
+                q, k, v, causal=True, softmax_scale=nonpos_scale, learnable_sink=sink_s, return_lse=True
             )
+            assert seen_configs[-1].use_2cta_instrs == (not force_1cta)
+            monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", False)
+            grads = torch.autograd.grad((out, lse), (q, k, v, sink_s), (do, dl))
+            if not is_fake_mode():
+                q64 = q.detach().double().requires_grad_(True)
+                k64 = k.detach().double().requires_grad_(True)
+                v64 = v.detach().double().requires_grad_(True)
+                sink64 = sink_s.detach().double().requires_grad_(True)
+                scores = torch.einsum(
+                    "bqhd,bkhd->bhqk", q64, k64.repeat_interleave(2, dim=2)
+                ) * nonpos_scale
+                idx = torch.arange(s_len, device="cuda")
+                scores = scores.masked_fill(idx[None, :] > idx[:, None], -math.inf)
+                full_logits = torch.cat([scores, sink64[None, :, None, None].expand(1, 4, s_len, 1)], dim=-1)
+                lse_ref = torch.logsumexp(full_logits, dim=-1)
+                probs = torch.softmax(full_logits, dim=-1)[..., :s_len]
+                out_ref = torch.einsum("bhqk,bkhd->bqhd", probs, v64.repeat_interleave(2, dim=2))
+                ref_grads = torch.autograd.grad(
+                    (out_ref, lse_ref), (q64, k64, v64, sink64), (do.double(), dl.double())
+                )
+                torch.testing.assert_close(out.float(), out_ref.float(), rtol=2e-2, atol=2e-2)
+                torch.testing.assert_close(lse, lse_ref.float(), rtol=1e-4, atol=1e-4)
+                for g_act, g_ref in zip(grads[:3], ref_grads[:3]):
+                    diff = g_act.float() - g_ref.float()
+                    assert diff.norm() < 0.012 * g_ref.float().norm().clamp_min(1e-6)
+                    assert diff.abs().max() < 0.036 * g_ref.float().abs().max().clamp_min(1e-6)
+                torch.testing.assert_close(grads[3], ref_grads[3].float(), rtol=2e-2, atol=2e-2)
+
+        monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", force_1cta)
+        with pytest.raises(ValueError, match="prefix mask"):
+            flash_attn_func(q, k, v, mask_mod=prefix_mask, aux_tensors=[_i32([4, 8])])
+        for p_val, splits in ((17, 4 if force_1cta else 1), (2**31 - 1, 1)):
+            monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", force_1cta)
+            out_p, lse_p = flash_attn_func(
+                q,
+                k,
+                v,
+                mask_mod=prefix_mask,
+                aux_tensors=[_i32([p_val])],
+                num_splits=splits,
+                return_lse=True,
+            )
+            assert seen_configs[-1].use_2cta_instrs == (not force_1cta)
+            monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", False)
+            grads_p = torch.autograd.grad((out_p, lse_p), (q, k, v), (do, dl))
+            if not is_fake_mode():
+                q64 = q.detach().double().requires_grad_(True)
+                k64 = k.detach().double().requires_grad_(True)
+                v64 = v.detach().double().requires_grad_(True)
+                idx = torch.arange(s_len, device="cuda")
+                scores = torch.einsum(
+                    "bqhd,bkhd->bhqk", q64, k64.repeat_interleave(2, dim=2)
+                ) / math.sqrt(512)
+                scores = scores.masked_fill(
+                    (idx[None, :] > idx[:, None]) & (idx[None, :] >= p_val), -math.inf
+                )
+                lse_ref = torch.logsumexp(scores, dim=-1)
+                out_ref = torch.einsum(
+                    "bhqk,bkhd->bqhd", torch.softmax(scores, dim=-1), v64.repeat_interleave(2, dim=2)
+                )
+                ref_grads = torch.autograd.grad(
+                    (out_ref, lse_ref), (q64, k64, v64), (do.double(), dl.double())
+                )
+                torch.testing.assert_close(out_p.float(), out_ref.float(), rtol=2e-2, atol=2e-2)
+                torch.testing.assert_close(lse_p, lse_ref.float(), rtol=1e-4, atol=1e-4)
+                for g_act, g_ref in zip(grads_p, ref_grads):
+                    torch.testing.assert_close(g_act.float(), g_ref.float(), rtol=3e-2, atol=3e-2)
+
+        # Logical-empty KV batch 0 (seqused_k=[0, 128]) with k-indexed mask_mod must not index -1
+        monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", force_1cta)
+        q_le = torch.randn(2, 128, 4, 512, device="cuda", dtype=torch.bfloat16)
+        k_le = torch.randn(2, 128, 2, 512, device="cuda", dtype=torch.bfloat16)
+        v_le = torch.randn_like(k_le)
+        allow_vec = torch.ones(128, device="cuda", dtype=torch.int32)
+        for sink_opt in (None, sink_s.detach()):
+            out_le, lse_le = fa_interface._flash_attn_fwd(
+                q_le,
+                k_le,
+                v_le,
+                seqused_k=_i32([0, 128]),
+                mask_mod=k_indexed_prefix_mask,
+                aux_tensors=[_i32([32, 32]), allow_vec],
+                learnable_sink=sink_opt,
+                return_lse=True,
+            )[:2]
+            assert seen_configs[-1].use_2cta_instrs == (not force_1cta)
+            if not is_fake_mode():
+                assert (out_le[0] == 0).all()
+                if sink_opt is None:
+                    assert torch.isneginf(lse_le[0]).all()
+                else:
+                    torch.testing.assert_close(
+                        lse_le[0], sink_opt[:, None].expand(4, 128), rtol=1e-4, atol=1e-4
+                    )
+    monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", False)
 
     if is_fake_mode():
         return

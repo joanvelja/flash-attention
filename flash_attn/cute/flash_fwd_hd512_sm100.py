@@ -90,6 +90,8 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
         num_stages_V: int = 2,
         mask_mod: Optional[Callable] = None,
         score_mod: Optional[Callable] = None,
+        prescale_scores: bool = False,
+        prefix_idx: Optional[int] = None,
     ):
         assert hdim == 512 and hdimv == 512, (
             f"FlashAttentionForwardHd512Sm100 requires hdim == hdimv == 512, got ({hdim}, {hdimv})"
@@ -99,6 +101,8 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
         )
         use_cpasync_kv = paged_kv_tma is False
         self.score_mod = score_mod
+        self.prescale_scores = prescale_scores
+        self.prefix_idx = prefix_idx
         self.mask_mod = mask_mod
         self.mask_mod_vec_size = getattr(mask_mod, "__vec_size__", 1) if mask_mod is not None else 1
         # Pack GQA when qhead_per_kvhead > 1 and divides tile_m (64) so TMA / cp.async loads the
@@ -537,7 +541,7 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
         )
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
         softmax_scale_log2 = Float32(math.log2(math.e))
-        if const_expr(self.score_mod is None):
+        if const_expr(self.score_mod is None and not self.prescale_scores):
             softmax_scale_log2 *= softmax_scale
 
         self.kernel(
@@ -811,6 +815,11 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
             mCuSeqlensK=mCuSeqlensK,
             mSeqUsedQ=mSeqUsedQ,
             mSeqUsedK=mSeqUsedK,
+            mPrefixLen=(
+                aux_data.tensors[self.prefix_idx]
+                if const_expr(self.prefix_idx is not None)
+                else None
+            ),
             tile_m=self.cta_tile_m,
             tile_n=self.tile_n,
         )
@@ -1619,13 +1628,9 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                         if const_expr(aux_data.tensors is not None)
                         else q_idx
                     )
-                    batch_ssa = scalar_to_ssa(batch_idx, Int32)
-                    head_ssa = scalar_to_ssa(logical_head, Int32)
-                    q_ssa = scalar_to_ssa(q_idx_safe, Int32)
+                    mask_args = (batch_idx, logical_head, q_idx_safe)
                 else:
-                    batch_ssa = None
-                    head_ssa = None
-                    q_ssa = None
+                    mask_args = None
                 softmax = SoftmaxSm100.create(
                     softmax_scale_log2,
                     rescale_threshold=self.rescale_threshold,
@@ -1653,13 +1658,11 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
                     warp_idx,
                     key_limit=key_limit,
                     score_args=(batch_idx, head_idx, q_row, softmax_scale)
-                    if const_expr(self.score_mod is not None)
+                    if const_expr(self.score_mod is not None or self.prescale_scores)
                     else None,
                     seqlen=seqlen,
                     q_idx=q_idx,
-                    batch_ssa=batch_ssa,
-                    head_ssa=head_ssa,
-                    q_ssa=q_ssa,
+                    mask_args=mask_args,
                     aux_data=aux_data,
                 )
                 states = (consumer_state_S, producer_state_P, producer_state_sm_stats)
@@ -1717,9 +1720,7 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
         score_args=None,
         seqlen=None,
         q_idx: Int32 = Int32(0),
-        batch_ssa=None,
-        head_ssa=None,
-        q_ssa=None,
+        mask_args=None,
         aux_data: AuxData = AuxData(),
     ):
         row = tidx % self.cta_tile_m
@@ -1745,6 +1746,8 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
             mine = tSrS_A[j] if keep_lo else tSrS_B[j]
             tSrS_t2r[j] = mine + sX[tidx, j]
 
+        if const_expr(self.prescale_scores):
+            tSrS_t2r.store(tSrS_t2r.load() * score_args[3])
         if const_expr(self.score_mod is not None):
             batch, head, packed_q, scale = score_args
             coords = cute.domain_offset(
@@ -1768,31 +1771,38 @@ class FlashAttentionForwardHd512Sm100(FlashAttentionMLAForward1CtaSm100):
             )
 
         if const_expr(self.mask_mod is not None):
-            kv_base = n_block * self.tile_n + (self.tile_n // 2) * half
-            q_in_bounds = q_idx < seqlen.seqlen_q
-            for j in cutlass.range_constexpr(cute.size(tSrS_t2r)):
-                kv_idx = kv_base + j
-                kv_idx_safe = (
-                    cutlass.min(kv_idx, seqlen.seqlen_k - 1)
-                    if const_expr(aux_data.tensors is not None)
-                    else kv_idx
-                )
-                keep = mask_mod_keep(
-                    self.mask_mod,
-                    self.mask_mod_vec_size,
-                    batch_ssa,
-                    head_ssa,
-                    q_ssa,
-                    kv_idx_safe,
-                    seqlen.seqlen_k,
-                    seqlen,
-                    aux_data,
-                )
-                tSrS_t2r[j] = (
-                    tSrS_t2r[j]
-                    if (keep and q_in_bounds and kv_idx < seqlen.seqlen_k)
-                    else -Float32.inf
-                )
+            if (seqlen.seqlen_k > 0) & (seqlen.seqlen_q > 0):
+                batch_idx_m, logical_head_m, q_idx_safe = mask_args
+                batch_ssa = scalar_to_ssa(batch_idx_m, Int32)
+                head_ssa = scalar_to_ssa(logical_head_m, Int32)
+                q_ssa = scalar_to_ssa(q_idx_safe, Int32)
+                kv_base = n_block * self.tile_n + (self.tile_n // 2) * half
+                q_in_bounds = q_idx < seqlen.seqlen_q
+                for j in cutlass.range_constexpr(cute.size(tSrS_t2r)):
+                    kv_idx = kv_base + j
+                    kv_idx_safe = (
+                        cutlass.min(kv_idx, seqlen.seqlen_k - 1)
+                        if const_expr(aux_data.tensors is not None)
+                        else kv_idx
+                    )
+                    keep = mask_mod_keep(
+                        self.mask_mod,
+                        self.mask_mod_vec_size,
+                        batch_ssa,
+                        head_ssa,
+                        q_ssa,
+                        kv_idx_safe,
+                        seqlen.seqlen_k,
+                        seqlen,
+                        aux_data,
+                    )
+                    tSrS_t2r[j] = (
+                        tSrS_t2r[j]
+                        if (keep and q_in_bounds and kv_idx < seqlen.seqlen_k)
+                        else -Float32.inf
+                    )
+            else:
+                tSrS_t2r.fill(-Float32.inf)
         elif num_valid < self.tile_n // 2:
             for j in cutlass.range_constexpr(cute.size(tSrS_t2r)):
                 tSrS_t2r[j] = tSrS_t2r[j] if j < num_valid else -Float32.inf
