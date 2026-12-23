@@ -219,3 +219,76 @@ def test_backward_unavailable():
         ValueError, match="head_dim=512 backward is not yet supported on SM90"
     ):
         flash_attn_func(q.requires_grad_(), k, v)
+
+
+def _make_annotated_prefix_mask():
+    @cute.jit
+    def prefix_mask(b, h, q_idx, k_idx, seqlen_info, aux_tensors):
+        p = utils.scalar_to_ssa(aux_tensors[0][utils.ssa_to_scalar(b)], cutlass.Int32)
+        return (k_idx <= q_idx) | (k_idx < p)
+
+    prefix_mask.__prefix_len_aux_idx__ = 0
+    return prefix_mask
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+@maybe_fake_tensor_mode(FAKE)
+def test_annotated_prefix_pruning(varlen):
+    mask = _make_annotated_prefix_mask()
+    q, k, v = _inputs(torch.bfloat16, 4, m=195, n=195, batch=2, kv_heads=1)
+    prefixes = [49, 131]
+    aux = [torch.tensor(prefixes, device="cuda", dtype=torch.int32)]
+    if not varlen:
+        out, lse = flash_attn_func(
+            q, k, v, mask_mod=mask, aux_tensors=aux, pack_gqa=True, return_lse=True
+        )
+        with pytest.raises(ValueError, match="prefix mask"):
+            flash_attn_func(
+                q, k, v, mask_mod=mask, aux_tensors=[torch.zeros(3, device="cuda", dtype=torch.int32)]
+            )
+        if is_fake_mode():
+            return
+        for b, p in enumerate(prefixes):
+            s = (
+                q[b].float().transpose(0, 1)
+                @ k[b].float().repeat_interleave(4, 1).transpose(0, 1).transpose(-2, -1)
+                / math.sqrt(512)
+            )
+            idx = torch.arange(195, device="cuda")
+            s = s.masked_fill((idx[None, :] > idx[:, None]) & (idx[None, :] >= p), -torch.inf)
+            l_ref = s.logsumexp(-1)
+            o_ref = (s.softmax(-1) @ v[b].float().repeat_interleave(4, 1).transpose(0, 1)).transpose(0, 1)
+            _check(out[b], lse[b], (o_ref, l_ref))
+    else:
+        lengths = [131, 195]
+        qp = torch.cat([q[b, :n] for b, n in enumerate(lengths)])
+        kp = torch.cat([k[b, :n] for b, n in enumerate(lengths)])
+        vp = torch.cat([v[b, :n] for b, n in enumerate(lengths)])
+        cu = torch.tensor([0, 131, 326], device="cuda", dtype=torch.int32)
+        out, lse = flash_attn_varlen_func(
+            qp,
+            kp,
+            vp,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=195,
+            max_seqlen_k=195,
+            mask_mod=mask,
+            aux_tensors=aux,
+            pack_gqa=True,
+            return_lse=True,
+        )
+        if is_fake_mode():
+            return
+        for b, (n, p) in enumerate(zip(lengths, prefixes)):
+            sl = slice(int(cu[b]), int(cu[b + 1]))
+            s = (
+                qp[sl].float().transpose(0, 1)
+                @ kp[sl].float().repeat_interleave(4, 1).transpose(0, 1).transpose(-2, -1)
+                / math.sqrt(512)
+            )
+            idx = torch.arange(n, device="cuda")
+            s = s.masked_fill((idx[None, :] > idx[:, None]) & (idx[None, :] >= p), -torch.inf)
+            l_ref = s.logsumexp(-1)
+            o_ref = (s.softmax(-1) @ vp[sl].float().repeat_interleave(4, 1).transpose(0, 1)).transpose(0, 1)
+            _check(out[sl], lse[:, sl], (o_ref, l_ref))

@@ -58,10 +58,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         intra_wg_overlap: bool = True,
         mma_pv_is_rs: bool = True,
         paged_kv_non_tma: bool = False,
+        prefix_idx: Optional[int] = None,
         registers: Sm90Registers,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        self.prefix_idx = prefix_idx
         self.num_mma_regs, self.num_producer_regs = registers.mma, registers.producer
         self.intra_wg_overlap = intra_wg_overlap
         self.mma_pv_is_rs = mma_pv_is_rs
@@ -608,6 +610,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             mCuBlockIdxOffsets=(
                 blocksparse_tensors.cu_block_idx_offsets
                 if blocksparse_tensors is not None
+                else None
+            ),
+            mPrefixLen=(
+                aux_data.tensors[self.prefix_idx]
+                if const_expr(self.prefix_idx is not None)
                 else None
             ),
             # Varlen sparse indexing uses num_n_blocks, so it needs the actual

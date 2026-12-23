@@ -284,6 +284,25 @@ def fwd_codegen_config(config: FwdConfig | MlaFwdConfig) -> FwdConfig | MlaFwdCo
     return replace(config, num_splits=num_splits, use_dynamic_varlen=False)
 
 
+def _prefix_len_aux_index(mask_mod, aux_tensors, batch_size, device):
+    """An annotated mask promises it never keeps k >= max(q + 1, prefix[b]).
+
+    Only square sequences use this upper bound. The callback is still evaluated
+    for every visited pair, so it may hide additional entries within the bound.
+    """
+    idx = getattr(mask_mod, "__prefix_len_aux_idx__", None)
+    if idx is not None:
+        if (
+            type(idx) is not int
+            or not 0 <= idx < len(aux_tensors or ())
+            or aux_tensors[idx].shape != (batch_size,)
+            or aux_tensors[idx].dtype != torch.int32
+            or aux_tensors[idx].device != device
+        ):
+            raise ValueError("prefix mask needs an int32 prefix length per sequence on Q's device")
+    return idx
+
+
 def _resolve_causal_local_window(causal, window_size_left, window_size_right, mask_mod=None):
     """Resolve causal/local/window settings into canonical form.
 
@@ -1048,6 +1067,11 @@ def _flash_attn_fwd(
     # hash score and mask mods for compile cache
     score_mod_hash = utils.hash_callable(score_mod) if score_mod is not None else False
     mask_mod_hash = utils.hash_callable(mask_mod) if mask_mod is not None else False
+    prefix_idx = (
+        _prefix_len_aux_index(mask_mod, aux_tensors, batch_size, device)
+        if arch // 10 == 9 and mask_mod is not None and not use_block_sparsity
+        else None
+    )
 
     if use_block_sparsity:
         assert qv is None, "block sparsity is not supported with qv"
@@ -1340,6 +1364,7 @@ def _flash_attn_fwd(
         causal,
         score_mod_hash,
         mask_mod_hash,
+        prefix_idx,
         use_block_sparsity,
         block_sparse_broadcast_pattern,
         tensor_broadcast_patterns,
@@ -1512,6 +1537,7 @@ def _flash_attn_fwd(
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
+                prefix_idx=prefix_idx,
                 registers=config.registers,
             )
         elif arch // 10 in [10, 11]:
