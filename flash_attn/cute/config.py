@@ -2443,11 +2443,8 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 )
             if not 1 <= config.num_splits <= 256:
                 raise ValueError(f"num_splits must be in [1, 256], got {config.num_splits}")
-        if inputs.local or inputs.has_score_mod or inputs.use_block_sparsity:
-            raise ValueError(
-                "SM100 hd512 does not yet support local attention, softcap, "
-                "block sparsity, or score_mod"
-            )
+        if inputs.use_block_sparsity:
+            raise ValueError("SM100 hd512 does not support block sparsity")
         if inputs.dtype not in ("torch.bfloat16", "torch.float16"):
             raise ValueError(f"SM100 hd512 supports bf16/fp16, got {inputs.dtype}")
         return
@@ -3215,7 +3212,7 @@ class BwdConfig:
     pack_gqa.py); the preprocess then writes LSE_log2 / dPsum / dQaccum per scratch head
     (num_heads / pack_factor) in packed row order and the postprocess reads them that way. A
     KV head's remaining qhead_per_kvhead / pack_factor sub-groups are separate tiles whose
-    dK / dV go through the fp32 accumulate + postprocess, or, with head_loop (hdim 256), the
+    dK / dV go through the fp32 accumulate + postprocess, or, with head_loop (hdim 256 or 512), the
     passes of one tile per KV head that keeps K / V resident and dK / dV in TMEM.
     fold_LSE_dPsum folds the LSE / dPsum subtractions into the S / dP MMAs (NOTE [hdim64 LSE /
     dPsum fold into the S / dP MMA] in flash_bwd_sm100.py).
@@ -3713,7 +3710,11 @@ def bwd_selection_reads_num_sms(inputs: BwdHeuristicInputs) -> bool:
     The interface looks the SM count up only then, so cross-compiling other calls needs no
     FLASH_ATTENTION_NUM_SMS.
     """
-    if inputs.requested_tile_n is not None or not can_use_bwd_fold(inputs):
+    if (
+        inputs.head_dim == 512
+        or inputs.requested_tile_n is not None
+        or not can_use_bwd_fold(inputs)
+    ):
         return False
     return any(
         not bwd_fold_forced(cand, inputs)
@@ -3908,9 +3909,40 @@ def sm120_bwd_fields(inputs: BwdHeuristicInputs) -> dict:
     }
 
 
+def _sm100_hd512_bwd_config(inputs: BwdHeuristicInputs, tile_m: int) -> BwdConfig:
+    # tile_m is the number of streamed rows in either direction. The stationary
+    # tile always has 64 rows per CTA. Only dKV loops over query heads.
+    if inputs.device_arch not in (100, 103) or inputs.head_dim != inputs.head_dim_v:
+        raise ValueError("hd512 backward requires SM100/SM103 and equal head dimensions")
+    if inputs.disable_2cta or inputs.use_block_sparsity:
+        raise ValueError("SM100 hd512 backward requires 2CTA and no block sparsity")
+    if inputs.dtype not in ("torch.bfloat16", "torch.float16"):
+        raise ValueError("SM100 hd512 backward requires bf16/fp16")
+    if tile_m not in (64, 128):
+        raise ValueError("SM100 hd512 backward streams 64 or 128 rows")
+    return BwdConfig(
+        device_capacity=10,
+        tile_m=tile_m,
+        tile_n=64,
+        num_stages_Q=1,
+        num_stages_dO=1,
+        num_threads=256,
+        use_2cta_instrs=True,
+        cluster_size=2,
+        spt=False,
+        pack_factor=1,
+        head_loop=inputs.qhead_per_kvhead > 1,
+        fold_LSE_dPsum=False,
+        registers=None,
+        **_SM90_ONLY_NEUTRAL_FIELDS,
+    )
+
+
 @lru_cache(maxsize=1024)
 def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
     """Select one fully resolved backward config from host-visible metadata."""
+    if inputs.device_capacity in (10, 11) and 512 in (inputs.head_dim, inputs.head_dim_v):
+        return _sm100_hd512_bwd_config(inputs, 128)
     fields = {**_SM90_ONLY_NEUTRAL_FIELDS, **_SM100_ONLY_NEUTRAL_FIELDS}
     match inputs.device_capacity:
         case 9:
@@ -4149,6 +4181,10 @@ def validate_bwd_config(config: BwdConfig, inputs: BwdHeuristicInputs) -> None:
         raise ValueError(
             f"Config targets SM{config.device_capacity}, but the problem targets SM{capacity}"
         )
+    if capacity in (10, 11) and 512 in (inputs.head_dim, inputs.head_dim_v):
+        if config != _sm100_hd512_bwd_config(inputs, config.tile_m):
+            raise ValueError("SM100 hd512 backward needs paired ownership and the GQA head loop")
+        return
     if config.tile_m <= 0 or config.tile_n <= 0:
         raise ValueError(f"Tile dimensions must be positive, got {(config.tile_m, config.tile_n)}")
     if config.tile_m % 16 != 0 or config.tile_n % 16 != 0:

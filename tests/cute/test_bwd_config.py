@@ -863,3 +863,28 @@ def test_cross_compiled_gqa_backward_needs_num_sms_only_to_pack(
                 q, k, v, out, torch.empty_like(out), lse, score_mod=score_mod,
                 score_mod_bwd=score_mod,
             )
+
+
+@pytest.mark.parametrize("arch", [100, 103])
+@pytest.mark.parametrize("ratio", [1, 3, 8])
+def test_sm100_hd512_split(arch, ratio):
+    inputs = make_inputs(
+        device_arch=arch,
+        head_dim=512,
+        head_dim_v=512,
+        num_heads=4 * ratio,
+        num_heads_kv=4,
+        has_mask_mod=True,
+        has_learnable_sink=True,
+        deterministic=True,
+    )
+    config = select_bwd_config(inputs)
+    assert config.use_2cta_instrs and config.cluster_size == 2
+    assert config.head_loop == (ratio > 1) and config.pack_factor == 1
+    for rows in (64, 128):
+        validate_bwd_config(replace(config, tile_m=rows), inputs)
+    with pytest.raises(ValueError, match="hd512"):
+        validate_bwd_config(replace(config, head_loop=ratio == 1), inputs)
+    for invalid in (dict(use_block_sparsity=True), dict(disable_2cta=True), dict(head_dim_v=256)):
+        with pytest.raises(ValueError, match="hd512"):
+            select_bwd_config(inputs._replace(**invalid))

@@ -34,7 +34,12 @@ from flash_attn.cute.block_info import BlockInfo
 from flash_attn.cute.mask import AttentionMask, AuxData
 import flash_attn.cute.blackwell_helpers as fa_sm100_utils
 from flash_attn.cute.flash_fwd_sm100 import DescaleTensors
-from flash_attn.cute.softmax import SoftmaxSm100, apply_learnable_sink, load_learnable_sink
+from flash_attn.cute.softmax import (
+    SoftmaxSm100,
+    apply_learnable_sink,
+    apply_score_mod_inner,
+    load_learnable_sink,
+)
 from flash_attn.cute.tile_scheduler import (
     SchedulerState,
     SchedulingMode,
@@ -80,9 +85,11 @@ class FlashAttentionMLAForwardSm100:
         rescale_threshold: float = 8.0,
         separate_kv: bool = False,
         mask_mod: Optional[Callable] = None,
+        score_mod: Optional[Callable] = None,
     ):
         assert not (separate_kv and has_qk), "separate_kv requires has_qk=False"
         self.separate_kv = separate_kv
+        self.score_mod = score_mod
         self.mask_mod = mask_mod
         self.mask_mod_vec_size = getattr(mask_mod, "__vec_size__", 1) if mask_mod is not None else 1
         self.is_causal = is_causal
@@ -94,7 +101,7 @@ class FlashAttentionMLAForwardSm100:
         self.rescale_threshold = float(rescale_threshold)
         self.is_local = False
         self.pack_gqa = pack_gqa
-        assert 0 < qhead_per_kvhead <= 128
+        assert qhead_per_kvhead > 0 and (not pack_gqa or qhead_per_kvhead <= 128)
         # qhead_per_kvhead is the real head count. Sparse MLA (MQA) pads it to the 128-row tile;
         # dense MQA (config.mla_2cta_pads_dense_qheads) pads it to the next power of two, at
         # least 64, since the heads-first Q/Qv/O TMA boxes cover one token's heads per 64-row
@@ -796,7 +803,7 @@ class FlashAttentionMLAForwardSm100:
         )
 
         LOG2_E = math.log2(math.e)
-        softmax_scale_log2 = softmax_scale * LOG2_E
+        softmax_scale_log2 = (softmax_scale * LOG2_E if const_expr(self.score_mod is None) else Float32(LOG2_E))
 
         # ==== Launch kernel ====
         self.kernel(
@@ -2836,6 +2843,7 @@ class FlashAttentionMLAForwardSm100:
                 store_P=store_P,
                 gRowMax=gRowMax,
                 packed_row0=cta_m_block * self.cta_tile_m,
+                score_args=(batch_idx, head_idx, seqlen, aux_data) if const_expr(self.score_mod is not None) else None,
             )
 
             ### first iteration ###
@@ -2976,6 +2984,7 @@ class FlashAttentionMLAForwardSm100:
         store_P: Optional[Callable] = None,
         gRowMax: Optional[cute.Tensor] = None,
         packed_row0: Int32 = 0,
+        score_args=None,
     ):
         leader_warp = warp_idx == 0
         tSrP = cute.make_rmem_tensor(tSrS_t2r.shape, self.dtype_P)
@@ -2995,6 +3004,21 @@ class FlashAttentionMLAForwardSm100:
             bitmask_col_offset = self.tile_n // 64 if warp_idx >= 2 else 0
             for i in cutlass.range_constexpr(cute.size(rBitmask)):
                 rBitmask[i] = sBitmask[bitmask_col_offset + i, consumer_state_bitmask.index]
+
+        if const_expr(self.score_mod is not None):
+            batch, head, seqlen, aux_data = score_args
+            # Layout B puts the two halves of each row in warps 0,1 and 2,3.
+            coords = cute.domain_offset(
+                (packed_row0 + tidx % 64, n_block * self.tile_n + (tidx // 64) * 64),
+                cute.make_identity_tensor((1, 64)),
+            )
+            apply_score_mod_inner(
+                tSrS_t2r, coords, self.score_mod, batch, head, softmax.softmax_scale,
+                getattr(self.score_mod, "__vec_size__", 1), Float32, aux_data, seqlen,
+                constant_q_idx=None,
+                qhead_per_kvhead=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
+                valid=(n_block >= 0) & (seqlen.seqlen_k > 0) & (seqlen.seqlen_q > 0),
+            )
 
         if const_expr(mask_fn is not None):
             mask_fn(tSrS_t2r, n_block=n_block, rBitmask=rBitmask)
