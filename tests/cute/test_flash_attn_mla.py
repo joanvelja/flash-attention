@@ -4046,3 +4046,83 @@ def test_flash_attn_mla_sparse_bwd_lse_grad(
         rel = ((got.double() - want).norm() / want.norm().clamp_min(1e-12)).item()
         assert rel < 2.5e-2, f"{name} rel-L2 {rel:.4e} too large"
 
+
+@pytest.mark.parametrize("recompute_p", [False, True])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("shared_kv", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_sparse_bwd_empty_kv_dlse(recompute_p, varlen, shared_kv):
+    """Physically empty K/V in sparse MLA (both saved-P and recompute-P) must propagate dlse
+    into dSink over logical Q rows and return zero dQ/dK/dV/dQv without asserting on p=None."""
+    if not IS_SM100:
+        pytest.skip()
+    device = "cuda"
+    dtype = torch.bfloat16
+    nheads, hdim, hdimv, topk_len = 64, 64, 512, 128
+    sink = torch.linspace(-1.0, 2.0, nheads, device=device, dtype=dtype, requires_grad=True)
+
+    if varlen:
+        # Allocate 7 physical rows with logical cu_seqlens_q=[0, 3, 5]; poison trailing rows [5, 7).
+        qv = torch.randn(7, nheads, hdimv, device=device, dtype=dtype, requires_grad=True)
+        v = torch.empty((0, 1, hdimv), device=device, dtype=dtype, requires_grad=True)
+        q = v if shared_kv else torch.randn(7, nheads, hdim, device=device, dtype=dtype, requires_grad=True)
+        k = v if shared_kv else torch.empty((0, 1, hdim), device=device, dtype=dtype, requires_grad=True)
+        gather_idx = torch.full((7, topk_len), -1, device=device, dtype=torch.int32)
+        cu_q = torch.tensor([0, 3, 5], device=device, dtype=torch.int32)
+        cu_k = torch.tensor([0, 0, 0], device=device, dtype=torch.int32)
+        out, lse = flash_attn_varlen_func(
+            q if not shared_kv else qv,
+            v if shared_kv else k,
+            v,
+            qv=None if shared_kv else qv,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=3,
+            max_seqlen_k=0,
+            gather_kv_indices=gather_idx,
+            learnable_sink=sink,
+            pack_gqa=True,
+            return_lse=True,
+            gather_bwd_recompute_p=recompute_p,
+        )
+        dlse = torch.randn_like(lse)
+        if not is_fake_mode():
+            dlse[5:] = float("nan")
+        leaves = (qv, v, sink) if shared_kv else (q, k, v, qv, sink)
+        grads = torch.autograd.grad((out, lse), leaves, (torch.randn_like(out), dlse))
+        if is_fake_mode():
+            return
+        for g in grads[:-1]:
+            assert (g[:5] == 0).all() if g.shape[0] > 0 else g.numel() == 0
+        torch.testing.assert_close(
+            grads[-1], dlse[:5].sum(dim=0).to(sink.dtype), rtol=0, atol=0
+        )
+    else:
+        qv = torch.randn(2, 5, nheads, hdimv, device=device, dtype=dtype, requires_grad=True)
+        v = torch.empty((2, 0, 1, hdimv), device=device, dtype=dtype, requires_grad=True)
+        q = v if shared_kv else torch.randn(2, 5, nheads, hdim, device=device, dtype=dtype, requires_grad=True)
+        k = v if shared_kv else torch.empty((2, 0, 1, hdim), device=device, dtype=dtype, requires_grad=True)
+        gather_idx = torch.full((2, 5, topk_len), -1, device=device, dtype=torch.int32)
+        out, lse = flash_attn_func(
+            q if not shared_kv else qv,
+            v if shared_kv else k,
+            v,
+            qv=None if shared_kv else qv,
+            gather_kv_indices=gather_idx,
+            learnable_sink=sink,
+            pack_gqa=True,
+            return_lse=True,
+            gather_bwd_recompute_p=recompute_p,
+        )
+        dlse = torch.randn_like(lse)
+        leaves = (qv, v, sink) if shared_kv else (q, k, v, qv, sink)
+        grads = torch.autograd.grad((out, lse), leaves, (torch.randn_like(out), dlse))
+        if is_fake_mode():
+            return
+        for g in grads[:-1]:
+            assert (g == 0).all() if g.numel() > 0 else True
+        torch.testing.assert_close(
+            grads[-1], dlse.sum(dim=(0, 1)).to(sink.dtype), rtol=0, atol=0
+        )
+
+

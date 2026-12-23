@@ -3238,11 +3238,12 @@ def _flash_attn_bwd_sparse_mla(
     arch = _get_device_arch()
     assert arch // 10 in [10, 11], "Unsupported compute capability. Supported: 10.x, 11.x"
     assert gather_kv_indices is not None, "require gather kv indices for backward"
+    is_empty = qv.numel() == 0 or v.numel() == 0
     if recompute_p:
         assert p is None and row_max is None, (
             "recompute_p mode reconstructs P in-kernel; p/row_max must not be passed"
         )
-    else:
+    elif not is_empty:
         assert p is not None and row_max is not None
 
     q_shape = q.shape if q is not None else qv.shape
@@ -3306,6 +3307,60 @@ def _flash_attn_bwd_sparse_mla(
         min_seqlen_k = seqlen_k 
 
     assert varlen_q == varlen_k, "sparse MLA bwd: either q and k are both varlen or not"
+
+    if is_empty:
+        dtype_v = v.dtype
+        assert k is None or dtype_v == torch.bfloat16, "sparse MLA dK requires bfloat16"
+
+        def _valid_varlen(n_rows, cu):
+            if n_rows == 0 or cu is None or fake_mode:
+                return None
+            return torch.arange(n_rows, device=device, dtype=torch.int32) < cu[-1]
+
+        q_valid = _valid_varlen(qv.shape[0], cu_seqlens_q)
+        k_valid = _valid_varlen(v.shape[0], cu_seqlens_k)
+        if q is not None:
+            if dq is None:
+                dq = torch.zeros_like(q)
+            else:
+                _validate_tensor(dq, "dq", q.shape, dtype_v, device)
+                if q_valid is None:
+                    dq.zero_()
+                else:
+                    dq.masked_fill_(q_valid[:, None, None], 0)
+        if k is not None:
+            if dk is None:
+                dk = torch.zeros_like(k, dtype=torch.float32)
+            else:
+                _validate_tensor(dk, "dk", k.shape, torch.float32, device)
+                if k_valid is None:
+                    dk.zero_()
+                else:
+                    dk.masked_fill_(k_valid[:, None, None], 0)
+        if dv is None:
+            dv = torch.zeros_like(v, dtype=torch.float32)
+        else:
+            _validate_tensor(dv, "dv", v.shape, torch.float32, device)
+            if k_valid is None:
+                dv.zero_()
+            else:
+                dv.masked_fill_(k_valid[:, None, None], 0)
+        if dqv is None:
+            dqv = torch.zeros_like(qv)
+        else:
+            _validate_tensor(dqv, "dqv", qv.shape, dtype_v, device)
+            if q_valid is None:
+                dqv.zero_()
+            else:
+                dqv.masked_fill_(q_valid[:, None, None], 0)
+        if learnable_sink is None:
+            dsink = None
+        elif dlse is None or qv.numel() == 0:
+            dsink = torch.zeros_like(learnable_sink)
+        else:
+            dlse_eff = dlse if q_valid is None else dlse.masked_fill(~q_valid[:, None], 0)
+            dsink = dlse_eff.sum(dim=(0, 1) if dlse_eff.ndim == 3 else 0).to(learnable_sink.dtype)
+        return dq, dk, dv, dqv, dsink
 
     # always use kv bitmask by default (handles -1 sentinel)
     disable_sparse_kv_bitmask = False
