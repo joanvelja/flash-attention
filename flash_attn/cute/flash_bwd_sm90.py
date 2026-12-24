@@ -762,9 +762,7 @@ class FlashAttentionBackwardSm90:
             mV_gmem,
             mQ_gmem,
             mdO_gmem,
-            tensormap_workspace
-            if const_expr(self.ragged_kv_tma or self.ragged_q_tma)
-            else None,
+            tensormap_workspace if const_expr(self.ragged_kv_tma or self.ragged_q_tma) else None,
             tma_tensor_dO,
             tma_tensor_dK if const_expr(self.qhead_per_kvhead == 1) else mdK,
             tma_tensor_dV if const_expr(self.qhead_per_kvhead == 1) else mdV,
@@ -1197,9 +1195,8 @@ class FlashAttentionBackwardSm90:
             producer_state_dO = self.make_operand_state(
                 cutlass.pipeline.PipelineUserType.Producer, self.dO_stage, second=True
             )
-            ragged_atoms = (
-                ((tma_atom_K, tma_atom_V) if const_expr(self.ragged_kv_tma) else ())
-                + ((tma_atom_Q, tma_atom_dO) if const_expr(self.ragged_q_tma) else ())
+            ragged_atoms = ((tma_atom_K, tma_atom_V) if const_expr(self.ragged_kv_tma) else ()) + (
+                (tma_atom_Q, tma_atom_dO) if const_expr(self.ragged_q_tma) else ()
             )
             tensormap_manager = None
             tensormap_gmem = ()
@@ -1535,7 +1532,9 @@ class FlashAttentionBackwardSm90:
                         cute.make_layout(1),
                         gQ,
                         sQ,
-                        **({"tma_desc_ptr": desc_ptrs[-2]} if const_expr(self.ragged_q_tma) else {}),
+                        **(
+                            {"tma_desc_ptr": desc_ptrs[-2]} if const_expr(self.ragged_q_tma) else {}
+                        ),
                     )[0],
                     pipeline_Q,
                 )
@@ -1546,7 +1545,9 @@ class FlashAttentionBackwardSm90:
                         cute.make_layout(1),
                         gdO,
                         sdO,
-                        **({"tma_desc_ptr": desc_ptrs[-1]} if const_expr(self.ragged_q_tma) else {}),
+                        **(
+                            {"tma_desc_ptr": desc_ptrs[-1]} if const_expr(self.ragged_q_tma) else {}
+                        ),
                     )[0],
                     pipeline_dO,
                 )
@@ -2305,9 +2306,10 @@ class FlashAttentionBackwardSm90:
         for r in cutlass.range_constexpr(cute.size(acc_S_mn, mode=[0])):
             lse_val = self._get_stat(tLSErLSE, r, lane_idx, shuffle=self.shuffle_LSE)
             for c in cutlass.range(cute.size(acc_S_mn, mode=[1]), unroll_full=True):
-                acc_S_mn[r, c] = cute.math.exp2(
-                    acc_S_mn[r, c] * softmax_scale_log2 - lse_val, fastmath=True
-                )
+                prob = cute.math.exp2(acc_S_mn[r, c] * softmax_scale_log2 - lse_val, fastmath=True)
+                if const_expr(self.score_mod is not None):
+                    prob = Float32(0.0) if lse_val == Float32.inf else prob
+                acc_S_mn[r, c] = prob
         tLSErdPsum = copy_utils.load_s2r(tLSEsdPsum[None, 0])
 
         # (4) [Pointwise 2] dS = P * (dP - dPsum)
@@ -2427,9 +2429,10 @@ class FlashAttentionBackwardSm90:
         for r in cutlass.range_constexpr(cute.size(acc_S_mn, mode=[0])):
             lse_val = self._get_stat(tLSErLSE, r, lane_idx, shuffle=self.shuffle_LSE)
             for c in cutlass.range(cute.size(acc_S_mn, mode=[1]), unroll_full=True):
-                acc_S_mn[r, c] = cute.math.exp2(
-                    acc_S_mn[r, c] * softmax_scale_log2 - lse_val, fastmath=True
-                )
+                prob = cute.math.exp2(acc_S_mn[r, c] * softmax_scale_log2 - lse_val, fastmath=True)
+                if const_expr(self.score_mod is not None):
+                    prob = Float32(0.0) if lse_val == Float32.inf else prob
+                acc_S_mn[r, c] = prob
         tLSErdPsum = copy_utils.load_s2r(
             tLSEsdPsum[None, 0 if const_expr(self.alias_stream_slots) else smem_idx_dO]
         )

@@ -505,9 +505,7 @@ class FlashAttentionBackwardHd512Sm100:
     @cute.jit
     def _restore(self, bank, values):
         width = cute.size(bank, mode=[1])
-        atom = cute.make_copy_atom(
-            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(width)), Float32
-        )
+        atom = cute.make_copy_atom(tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(width)), Float32)
         copy = tcgen05.make_tmem_copy(atom, bank).get_slice(cute.arch.thread_idx()[0] % 128)
         cute.copy(copy, values, copy.partition_D(bank))
         cute.arch.fence_view_async_tmem_store()
@@ -533,9 +531,7 @@ class FlashAttentionBackwardHd512Sm100:
                 pipe.producer_commit_w_index(Int32(0))
 
     @cute.jit
-    def _is_interior_tile(
-        self, dq: cutlass.Constexpr, owner_base, streamed_base, seq, left, right
-    ):
+    def _is_interior_tile(self, dq: cutlass.Constexpr, owner_base, streamed_base, seq, left, right):
         q0, k0 = (owner_base, streamed_base) if const_expr(dq) else (streamed_base, owner_base)
         q1 = q0 + (127 if const_expr(dq) else self.n - 1)
         k1 = k0 + (self.n - 1 if const_expr(dq) else 127)
@@ -614,9 +610,7 @@ class FlashAttentionBackwardHd512Sm100:
                         keep = keep & (k <= center + right)
                     l_val = lse if const_expr(dq) else lse[col + j]
                     prob = (
-                        cute.math.exp2(s[j] * factor - l_val, fastmath=True)
-                        if keep
-                        else Float32(0)
+                        cute.math.exp2(s[j] * factor - l_val, fastmath=True) if keep else Float32(0)
                     )
                     s[j] = prob
                     if const_expr(not dq):
@@ -1053,9 +1047,7 @@ class FlashAttentionBackwardHd512Sm100:
                             )
                             if t + 1 < steps:
                                 next_t = t + 1
-                                s_next_bank = self._bank(
-                                    ptr + 256 + (next_t & 1) * self.n, w_half
-                                )
+                                s_next_bank = self._bank(ptr + 256 + (next_t & 1) * self.n, w_half)
                                 ring_cons = self._mma_score(
                                     score,
                                     s_next_bank,
@@ -1168,9 +1160,7 @@ class FlashAttentionBackwardHd512Sm100:
                         sb_idx = first + t
                         streamed = sb_idx * self.n
                         self._wait_umma(s_mbars + (t & 1), (t >> 1) & 1)
-                        s_sub = self._bank(
-                            ptr + 256 + (t & 1) * self.n + wg * w_quarter, w_quarter
-                        )
+                        s_sub = self._bank(ptr + 256 + (t & 1) * self.n + wg * w_quarter, w_quarter)
                         prob = self._read(s_sub)
                         raw = (
                             cute.make_rmem_tensor_like(prob)

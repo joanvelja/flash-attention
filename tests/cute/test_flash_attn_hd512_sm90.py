@@ -640,3 +640,66 @@ def test_singular_score_mod_bwd_masked_zeros():
     ref = (s_mod.softmax(-1) @ vf.repeat_interleave(2, 1).transpose(0, 1)).transpose(0, 1)
     for act, exp in zip((dq[0], dk[0], dv[0]), torch.autograd.grad(ref, (qf, kf, vf), do[0].float())):
         _check_grad(act, exp, q.dtype)
+
+
+@cute.jit
+def _pos_reciprocal(score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return 1.0 / score
+
+
+@cute.jit
+def _pos_reciprocal_bwd(grad, score, b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return -grad / (score * score)
+
+
+@pytest.mark.parametrize("sq", [64, 1])
+@pytest.mark.parametrize("packed", [False, True])
+@maybe_fake_tensor_mode(FAKE)
+def test_backward_positive_reciprocal_padded_q_rows(sq, packed):
+    """Padded Q rows produce S=0 -> score_mod(0)=+inf; with LSE=+inf, P must stay 0 (not NaN)."""
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    if not packed:
+        q = torch.zeros(1, sq, 1, 512, **opts)
+        k = torch.zeros(1, 32, 1, 512, **opts)
+        v = torch.zeros_like(k)
+        q[..., 0] = 1.0
+        k[..., 0] = 1.0
+        for x in (q, k, v):
+            x.requires_grad_()
+        out, _ = flash_attn_func(
+            q, k, v, softmax_scale=1.0, score_mod=_pos_reciprocal, score_mod_bwd=_pos_reciprocal_bwd
+        )
+        dq, dk, dv = torch.autograd.grad(out, (q, k, v), torch.ones_like(out))
+        if is_fake_mode():
+            return
+        assert all(torch.isfinite(g).all() for g in (dq, dk, dv))
+        torch.testing.assert_close(dv, torch.full_like(dv, sq / 32.0), rtol=0.01, atol=0)
+    else:
+        q = torch.zeros(sq + 3, 1, 512, **opts)
+        k = torch.zeros(64, 1, 512, **opts)
+        v = torch.zeros_like(k)
+        q[..., 0] = 1.0
+        k[..., 0] = 1.0
+        cu_q = torch.tensor([0, sq, sq + 3], device="cuda", dtype=torch.int32)
+        cu_k = torch.tensor([0, 32, 64], device="cuda", dtype=torch.int32)
+        for x in (q, k, v):
+            x.requires_grad_()
+        out, _ = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max(sq, 3),
+            max_seqlen_k=32,
+            softmax_scale=1.0,
+            score_mod=_pos_reciprocal,
+            score_mod_bwd=_pos_reciprocal_bwd,
+        )
+        grad_out = torch.zeros_like(out)
+        grad_out[:sq] = 1.0
+        dq, dk, dv = torch.autograd.grad(out, (q, k, v), grad_out)
+        if is_fake_mode():
+            return
+        assert all(torch.isfinite(g).all() for g in (dq, dk, dv))
+        torch.testing.assert_close(dv[:32], torch.full_like(dv[:32], sq / 32.0), rtol=0.01, atol=0)

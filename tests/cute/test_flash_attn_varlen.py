@@ -265,18 +265,21 @@ def test_sm90_varlen_backward_nan_q_do_shapes(dtype, d, dv):
     out_padded[386:].zero_()
     dout0 = torch.randn_like(out_padded)
 
-    # _flash_attn_bwd checks out.shape == dout.shape == (total_q, H, dv); pass a slice view into
-    # the 448-row buffer so rows [386, 448) sit immediately past total_q in memory.
+    # Poison BOTH following-sequence interior rows [193, 386) (which a launch-wide 386-row TMA
+    # descriptor would still read during sequence 0's final Q tile [192, 256)) AND rows [386, 448)
+    # past total_q, then verify sequence 0's gradients (dq[:193], dk[:256], dv[:256]) match 0-fill.
     def run_bwd_view(fill_val):
         q_buf = q0.clone()
         dout_buf = dout0.clone()
-        q_buf[386:] = fill_val
-        dout_buf[386:] = fill_val
+        q_buf[193:] = fill_val
+        dout_buf[193:] = fill_val
+        out_view = out_padded.clone()
+        out_view[193:] = 0.0
         dq, dk, dv_g = _flash_attn_bwd(
             q_buf[:386],
             k0,
             v0,
-            out_padded[:386],
+            out_view[:386],
             dout_buf[:386],
             lse,
             cu_seqlens_q=cu_seqlens_q,
@@ -285,7 +288,7 @@ def test_sm90_varlen_backward_nan_q_do_shapes(dtype, d, dv):
             max_seqlen_k=256,
             causal=True,
         )[:3]
-        return dq, dk, dv_g
+        return dq[:193], dk[:256], dv_g[:256]
 
     ref = run_bwd_view(0.0)
     got = run_bwd_view(float("nan"))

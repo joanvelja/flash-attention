@@ -1552,3 +1552,73 @@ def test_hd512_backward_edge_contracts(monkeypatch):
     assert (dk_buf[:, 23:] == -4.5).all()
     assert (dv_buf[:, 23:] == -5.5).all()
 
+
+import cutlass
+import cutlass.cute as cute
+
+
+@cute.jit
+def _scalar_bound_mask(b, h, q_idx, kv_idx, seqlen_info, aux_tensors, aux_scalars):
+    return kv_idx <= q_idx + aux_scalars[0]
+
+
+@pytest.mark.parametrize("s", [64, 128])
+def test_hd512_window_cache_collision_and_softcap_scalars_and_neginf_sink(s):
+    """Regression coverage for:
+    1) (1, 23) vs (12, 3) closure-cell representation collision on 1CTA (s=64) & 2CTA (s=128)
+    2) softcap + mask_mod using aux_scalars (fwd + bwd)
+    3) learnable_sink=-inf with empty row + nonzero dLSE matching PaddedDSinkReduceKernel convention.
+    """
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    q = torch.zeros(1, s, 1, 512, **opts)
+    k = torch.zeros_like(q)
+    v = torch.arange(s, **opts).view(1, s, 1, 1).expand_as(q).contiguous()
+    for order in (
+        [((1, 23), 23.0, 25), ((12, 3), 7.5, 16)],
+        [((12, 3), 7.5, 16), ((1, 23), 23.0, 25)],
+    ):
+        for window, mean, count in order:
+            out, lse = flash_attn_func(q, k, v, window_size=window, num_splits=1, return_lse=True)
+            assert (out[0, 12, 0].float() - mean).abs().max().item() < 0.25
+            assert abs(lse[0, 0, 12].item() - math.log(count)) < 1e-4
+
+    # softcap + aux_scalars fwd + bwd
+    qs = torch.randn(1, 65, 2, 512, **opts, requires_grad=True)
+    ks = torch.randn(1, 65, 2, 512, **opts, requires_grad=True)
+    vs = torch.randn(1, 65, 2, 512, **opts, requires_grad=True)
+    for lim in (0, 8):
+        out_sc, _ = flash_attn_func(
+            qs,
+            ks,
+            vs,
+            softcap=1.5,
+            mask_mod=_scalar_bound_mask,
+            aux_scalars=(cutlass.Int32(lim),),
+            return_lse=True,
+        )
+        dq_sc, dk_sc, dv_sc = torch.autograd.grad(out_sc, (qs, ks, vs), torch.ones_like(out_sc))
+        assert all(torch.isfinite(g).all() for g in (out_sc, dq_sc, dk_sc, dv_sc))
+
+    # sink = -inf on causal row 0 with seqlen_q > seqlen_k (row 0 sees 0 keys -> lse = -inf)
+    qe = torch.randn(1, 65, 2, 512, **opts)
+    ke = torch.randn(1, 64, 2, 512, **opts)
+    ve = torch.randn_like(ke)
+    sink_inf = torch.tensor([-float("inf"), -float("inf")], device="cuda", dtype=torch.float32)
+    out_inf, lse_inf = fa_interface._flash_attn_fwd(
+        qe, ke, ve, causal=True, learnable_sink=sink_inf, return_lse=True
+    )[:2]
+    assert torch.isneginf(lse_inf[0, :, 0]).all()
+    dlse_inf = torch.zeros_like(lse_inf)
+    dlse_inf[0, :, 0] = 1.0
+    _, _, _, dsink_inf = fa_interface._flash_attn_bwd(
+        qe,
+        ke,
+        ve,
+        out_inf,
+        torch.zeros_like(out_inf),
+        lse_inf,
+        causal=True,
+        learnable_sink=sink_inf,
+        dlse=dlse_inf,
+    )
+    torch.testing.assert_close(dsink_inf, torch.ones_like(sink_inf))

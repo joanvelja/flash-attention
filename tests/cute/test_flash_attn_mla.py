@@ -4124,5 +4124,3 @@ def test_flash_attn_mla_sparse_bwd_empty_kv_dlse(recompute_p, varlen, shared_kv)
         torch.testing.assert_close(
             grads[-1], dlse.sum(dim=(0, 1)).to(sink.dtype), rtol=0, atol=0
         )
-
-

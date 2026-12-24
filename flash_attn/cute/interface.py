@@ -1374,8 +1374,8 @@ def _flash_attn_fwd(
         seqused_q is None,
         seqused_k is None,
         page_table is not None,
-        window_size_left is not None,
-        window_size_right is not None,
+        window_size_left if (use_hd512 and local) else (window_size_left is not None),
+        window_size_right if (use_hd512 and local) else (window_size_right is not None),
         (
             torch2cute_dtype_map[learnable_sink.dtype]
             if learnable_sink is not None
@@ -2872,12 +2872,6 @@ def _flash_attn_bwd(
                 cluster_shape_m=cluster_size,
             )
 
-    if split_hd512 and learnable_sink is not None:
-        # The sink reduction visits the whole padded stats allocation, including
-        # gaps between packed sequences and inactive seqused tiles.
-        dpsum.zero_()
-        lse_log2.fill_(float("inf"))
-
     # Preprocess kernel: compute (o * dout).sum(dim=-1) - dLSE, lse * log2_e, and zero out dq_accum.
     _bwd_preprocess(
         out, dout, dpsum, lse, lse_log2, dq_accum,
@@ -3032,10 +3026,9 @@ def _flash_attn_bwd(
             )
         if learnable_sink is None:
             return dq, dk, dv
-        sink = learnable_sink.float().unsqueeze(-1)
-        terms = torch.exp2(sink * utils.LOG2_E - lse_log2) * dpsum
-        dsink = -terms.sum(dim=(0, 2) if terms.ndim == 3 else 1)
-        return dq, dk, dv, dsink.to(learnable_sink.dtype)
+        dsink = torch.empty_like(learnable_sink)
+        _bwd_dsink_padded(dpsum, lse, learnable_sink, dsink, cu_seqlens_q, seqused_q, tile_m, arch=arch)
+        return dq, dk, dv, dsink
 
     dsink = torch.empty_like(learnable_sink) if learnable_sink is not None else None
     # Bound ragged TMA loads with per-CTA descriptors: K/V and Q/dO on SM90 and SM100.
@@ -3286,7 +3279,7 @@ def _flash_attn_bwd(
 
     if split_sm90:
         if learnable_sink is not None:
-            _bwd_dsink_padded(dpsum, lse, learnable_sink, dsink, cu_seqlens_q, seqused_q, tile_m)
+            _bwd_dsink_padded(dpsum, lse, learnable_sink, dsink, cu_seqlens_q, seqused_q, tile_m, arch=arch)
     else:
         _bwd_postprocess_convert(
             dq_accum, dq, softmax_scale,
@@ -3338,9 +3331,9 @@ def _flash_attn_bwd(
 _flash_attn_bwd.compile_cache = get_jit_cache("bwd")
 
 
-def _bwd_dsink_padded(dpsum, lse, sink, dsink, cu, used, tile_m):
-    """SM90 split dQ has no postprocess CTA to perform the sink reduction."""
-    key = (sink.dtype, cu is not None, used is not None, tile_m)
+def _bwd_dsink_padded(dpsum, lse, sink, dsink, cu, used, tile_m, *, arch: int = 90):
+    """Split dQ backward has no postprocess CTA to perform the sink reduction."""
+    key = (arch, sink.dtype, cu is not None, used is not None, tile_m)
     cache = _bwd_dsink_padded.compile_cache
     if key not in cache:
         args = [to_cute_tensor(t, assumed_align=4) if t is not None else None
