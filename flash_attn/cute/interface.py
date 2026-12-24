@@ -864,8 +864,6 @@ def _flash_attn_fwd(
         if arch // 10 == 9 and head_dim == head_dim_v == 512:
             if requires_grad and block_sparse_tensors is not None:
                 raise ValueError("SM90 head_dim=512 split backward does not support block sparsity")
-            if softmax_scale is not None and not softmax_scale > 0:
-                raise ValueError("SM90 head_dim=512 requires softmax_scale > 0")
         if qv is None and head_dim_v == 512 and head_dim != head_dim_v:
             raise ValueError(
                 f"Asymmetric head_dim={head_dim}, head_dim_v=512 requires qv (MLA); "
@@ -1070,7 +1068,7 @@ def _flash_attn_fwd(
         if mask_mod is not None and ((arch // 10 == 9 and not use_block_sparsity) or use_hd512)
         else None
     )
-    prescale_scores = use_hd512 and score_mod is None and softmax_scale <= 0.0
+    prescale_scores = (arch // 10 == 9 or use_hd512) and score_mod is None and softmax_scale <= 0.0
 
     if use_block_sparsity:
         assert qv is None, "block sparsity is not supported with qv"
@@ -1539,6 +1537,7 @@ def _flash_attn_fwd(
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
                 prefix_idx=prefix_idx,
                 registers=config.registers,
+                prescale_scores=prescale_scores,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
@@ -2544,8 +2543,6 @@ def _flash_attn_bwd(
     head_dim_v = v.shape[-1]
 
     split_sm90 = arch // 10 == 9 and head_dim == head_dim_v == 512
-    if split_sm90 and softmax_scale is not None and not softmax_scale > 0:
-        raise ValueError("SM90 head_dim=512 requires softmax_scale > 0")
     window_size = [window_size_left, window_size_right]
     causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
         causal, window_size_left, window_size_right, mask_mod
@@ -2899,6 +2896,7 @@ def _flash_attn_bwd(
     score_mod_hash = utils.hash_callable(score_mod) if score_mod else False
     score_mod_bwd_hash = utils.hash_callable(score_mod_bwd) if score_mod_bwd else False
     mask_mod_hash = utils.hash_callable(mask_mod) if mask_mod else False
+    prescale_scores = arch // 10 == 9 and score_mod is None and softmax_scale <= 0.0
     num_aux_tensors = len(aux_tensors) if aux_tensors else 0
     aux_tensor_metadata = get_aux_tensor_metadata(aux_tensors) if aux_tensors is not None else None
     aux_scalar_metadata = tuple(type(s) for s in aux_scalars) if aux_scalars is not None else None
@@ -3065,7 +3063,7 @@ def _flash_attn_bwd(
         )
         n_desc = (3 if ragged_kv else 0) + (4 if ragged_q else 0)
         bwd_tensormap_workspace = torch.empty((n_ctas, n_desc, 16), dtype=torch.int64, device=device)
-    compile_key = compile_key + (bwd_tensormap_workspace is not None,)
+    compile_key = compile_key + (bwd_tensormap_workspace is not None, prescale_scores)
     dq_main = dq if split_sm90 else dq_accum
     compiled_bwd = _flash_attn_bwd.compile_cache.get(compile_key)
     if compiled_bwd is None:
@@ -3149,6 +3147,7 @@ def _flash_attn_bwd(
                 q_subtile_factor=q_subtile_factor,
                 dQ_single_wg=config.dQ_single_wg,
                 prefix_idx=bwd_prefix_idx,
+                prescale_scores=prescale_scores,
                 spt=config.spt,
                 registers=config.registers,
             )
