@@ -1487,6 +1487,8 @@ class FlashAttentionMLAForwardSm100:
         producer_state: pipeline.PipelineState,
     ):
         pipeline_cpasync.consumer_wait(consumer_state)
+        # Each CTA fences its own SMEM: the leader's tcgen05.mma reads both.
+        cute.arch.fence_view_async_shared()
         with cute.arch.elect_one():
             pipeline_mma.producer_commit(producer_state)
         consumer_state.advance()
