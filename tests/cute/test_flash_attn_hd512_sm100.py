@@ -18,7 +18,7 @@ if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in
     11,
 ):
     pytest.skip(
-        "SM100/SM103/SM107/SM110 required for hd512 forward tests",
+        "SM100/SM103/SM107/SM110 required for hd512 tests",
         allow_module_level=True,
     )
 
@@ -526,17 +526,9 @@ def test_hd512_mla_rope128_fp16_and_causal(monkeypatch):
 
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_hd512_unsupported_guards(monkeypatch):
-    """Verify clean ValueError for unsupported hd512 / hdim=128+512 combinations."""
+    """Verify clean ValueError for unsupported hdim=128+512 combinations."""
     monkeypatch.delenv("FLASH_ATTENTION_MLA_1CTA", raising=False)
-    q512 = torch.randn(1, 64, 8, 512, device="cuda", dtype=torch.bfloat16)
-    k512 = torch.randn(1, 64, 2, 512, device="cuda", dtype=torch.bfloat16)
     v512 = torch.randn(1, 64, 2, 512, device="cuda", dtype=torch.bfloat16)
-
-    with pytest.raises(ValueError, match="softcap"):
-        flash_attn_func(q512, k512, v512, softcap=50.0)
-
-    with pytest.raises(ValueError, match="local"):
-        flash_attn_func(q512, k512, v512, window_size=(32, 0))
 
     q128 = torch.randn(1, 1, 8, 128, device="cuda", dtype=torch.bfloat16)
     k128 = torch.randn(1, 64, 2, 128, device="cuda", dtype=torch.bfloat16)
@@ -714,18 +706,6 @@ def test_hd512_mm_prefix_mask_mod(
             assert diff < 0.025, f"dense mm_prefix batch {b} max_diff={diff}"
 
 
-@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
-def test_hd512_unsupported_score_mod_and_local_guards():
-    """Verify explicit ValueError for unsupported score_mod and local sliding window on hd512."""
-    q = torch.randn(1, 128, 8, 512, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(1, 128, 2, 512, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn(1, 128, 2, 512, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="local attention"):
-        flash_attn_func(q, k, v, window_size=(64, 0))
-    with pytest.raises(ValueError, match="score_mod"):
-        flash_attn_func(q, k, v, score_mod=lambda s, b, h, q_i, k_i, seq, aux: s)
-
-
 # ---- Checks against an fp32 reference on peaked logits ----
 #
 # Every query strongly prefers one random key, so a single missing, extra or misplaced key changes
@@ -756,20 +736,29 @@ def _peaked_inputs(lens_q, lens_k, heads, heads_kv, dtype=torch.bfloat16):
     return q.to(dtype), k.to(dtype), v.to(dtype)
 
 
-def _ref(q, k, v, causal=False, sink=None):
+def _ref(q, k, v, causal=False, sink=None, *, allowed=None, scale=None, score_mod=None):
     """(O, LSE) of one sequence, (s_q, h, d) and (h, s_q); rows without a visible key give 0 / -inf."""
     s_q, heads, d = q.shape
     s_k, g = k.shape[0], heads // k.shape[1]
-    s = torch.einsum("qhd,khd->hqk", q.float(), k.float().repeat_interleave(g, 1)) * d**-0.5
+    s = torch.einsum("qhd,khd->hqk", q.float(), k.float().repeat_interleave(g, 1))
+    s = s * (d**-0.5 if scale is None else scale)
+    if score_mod is not None:
+        s = score_mod(s)
     if causal:
         limit = torch.arange(s_q, device=q.device)[:, None] + s_k - s_q
-        s = s.masked_fill(torch.arange(s_k, device=q.device)[None] > limit, -math.inf)
+        allowed = torch.arange(s_k, device=q.device)[None] <= limit
+    if allowed is not None:
+        s = s.masked_fill(~allowed, -math.inf)
     if sink is not None:
         s = torch.cat([s, sink[:, None, None].expand(heads, s_q, 1)], -1)
     if s.shape[-1] == 0:
         return torch.zeros_like(q, dtype=torch.float32), torch.full((heads, s_q), -math.inf, device=q.device)
-    p = torch.softmax(s, -1).nan_to_num(0.0)[..., :s_k]
-    return torch.einsum("hqk,khd->qhd", p, v.float().repeat_interleave(g, 1)), torch.logsumexp(s, -1)
+    # Evaluating softmax or logsumexp on all -inf gives NaNs in autograd even with zero dO.
+    empty = torch.isneginf(s).all(dim=-1)
+    s = s.masked_fill(empty[..., None], 0.0)
+    p = torch.softmax(s, -1).masked_fill(empty[..., None], 0.0)[..., :s_k]
+    lse = torch.logsumexp(s, -1).masked_fill(empty, -math.inf)
+    return torch.einsum("hqk,khd->qhd", p, v.float().repeat_interleave(g, 1)), lse
 
 
 def _call(q, k, v, lens_q, lens_k, layout, **kw):
@@ -964,22 +953,316 @@ def test_hd512_varlen_ignores_unused_v_rows(poison, layout, seqlen_q, num_splits
         _check(results, q, k, v, lens_q, lens_k)
 
 
-@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
-def test_hd512_requires_grad_rejected():
-    """SM100 hd512 is forward-only and must reject requires_grad inputs cleanly."""
-    q = torch.randn(1, 64, 8, 512, device="cuda", dtype=torch.bfloat16).requires_grad_(True)
-    k = torch.randn(1, 64, 2, 512, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn(1, 64, 2, 512, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="backward"):
-        flash_attn_func(q, k, v)
+_requires_hd512_backward = pytest.mark.skipif(
+    torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="hd512 backward requires SM100/SM103",
+)
 
-    cu = torch.tensor([0, 64], device="cuda", dtype=torch.int32)
-    q_v = q.squeeze(0).detach().requires_grad_(True)
-    with pytest.raises(ValueError, match="backward"):
-        flash_attn_varlen_func(
-            q_v, k.squeeze(0), v.squeeze(0), cu_seqlens_q=cu, cu_seqlens_k=cu,
-            max_seqlen_q=64, max_seqlen_k=64,
+
+def _check_backward(
+    q, k, v, *, varlen=None, rows=None, masks=None, ref_score_mod=None, with_dlse=False, **kwargs
+):
+    """Compare live rows of O, LSE and all input gradients to per-sequence FP32 autograd."""
+    sink = kwargs.get("learnable_sink")
+    inputs = (q, k, v) if sink is None else (q, k, v, sink)
+    for x in inputs:
+        x.requires_grad_()
+    if varlen is None:
+        out, lse = flash_attn_func(q, k, v, return_lse=True, **kwargs)
+        rows = [(b, b) for b in range(q.shape[0])]
+    else:
+        out, lse = flash_attn_varlen_func(q, k, v, return_lse=True, **varlen, **kwargs)
+    dout = torch.randn_like(q)
+    dlse = torch.randn_like(lse) if with_dlse else None
+    if varlen is not None and "seqused_q" in varlen and not is_fake_mode():
+        # Make inadvertent use of dO and dLSE padding just as visible as reading Q/K/V padding.
+        dout.masked_fill_(q.isnan(), math.nan)
+        if with_dlse:
+            dlse.masked_fill_(q[..., 0].transpose(-1, -2).isnan(), math.nan)
+    outputs, grads = ((out, lse), (dout, dlse)) if with_dlse else ((out,), (dout,))
+    deterministic = kwargs.get("deterministic", False)
+    actual = torch.autograd.grad(outputs, inputs, grads, retain_graph=deterministic)
+    if is_fake_mode():
+        return
+    if varlen is not None and "seqused_q" in varlen:
+        for x, grad in zip((q, k, v), actual):
+            assert (grad[x.isnan()] == 0).all(), "nonzero gradient in seqused padding"
+    if deterministic:
+        for _ in range(2):
+            repeat = torch.autograd.grad(outputs, inputs, grads, retain_graph=True)
+            for got, expected in zip(repeat, actual):
+                assert torch.equal(
+                    got.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
+                )
+
+    def check(name, got, ref):
+        # Bound both localized mistakes and diffuse errors, independently per tensor/sequence.
+        diff = got.float() - ref
+        tol = 0.012 if q.dtype == torch.bfloat16 else 0.002
+        rel_l2 = diff.norm() / ref.norm().clamp_min(1e-6)
+        rel_max = diff.abs().max() / ref.abs().max().clamp_min(1e-6)
+        assert rel_l2 < tol and rel_max < 3 * tol, f"{name}: {rel_l2=}, {rel_max=}"
+
+    dsink = torch.zeros_like(sink) if sink is not None else None
+    for b, (qi, ki) in enumerate(rows):
+        qr, kr, vr = (x.detach().float().requires_grad_() for x in (q[qi], k[ki], v[ki]))
+        ref_inputs = (qr, kr, vr) if sink is None else (qr, kr, vr, sink)
+        ro, rl = _ref(
+            qr,
+            kr,
+            vr,
+            causal=kwargs.get("causal", False),
+            sink=sink,
+            allowed=None if masks is None else masks[b],
+            scale=kwargs.get("softmax_scale"),
+            score_mod=ref_score_mod,
         )
+        check(f"O[{b}]", out[qi], ro)
+        torch.testing.assert_close(lse.transpose(-1, -2)[qi].T, rl, rtol=0, atol=1e-3)
+        empty = rl.T.isneginf()
+        assert (out[qi][empty] == 0).all() and (actual[0][qi][empty] == 0).all()
+        if with_dlse:
+            weights = (dout[qi].float(), dlse.transpose(-1, -2)[qi].T)
+            ref = torch.autograd.grad((ro, rl), ref_inputs, weights)
+        else:
+            ref = torch.autograd.grad(ro, ref_inputs, dout[qi].float())
+        for name, idx, got, expected in zip(("dQ", "dK", "dV"), (qi, ki, ki), actual, ref):
+            check(f"{name}[{b}]", got[idx], expected)
+        if sink is not None:
+            dsink += ref[3]
+    if sink is not None:
+        check("dsink", actual[3], dsink)
+
+
+@_requires_hd512_backward
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "heads,sq,sk,mode",
+    [
+        (2, 129, 257, "full"),
+        (2, 197, 129, "causal"),  # bottom-right alignment leaves 68 empty rows
+        (16, 193, 257, "causal"),
+        (16, 129, 273, "deterministic"),
+        (6, 131, 203, "local"),
+        (258, 65, 19, "full"),  # unpacked ratio exceeds a 128-row tile
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_backward_dense(dtype, heads, sq, sk, mode):
+    torch.manual_seed(1337)
+    q = torch.randn(2, sq, heads, 512, device="cuda", dtype=dtype)
+    k = torch.randn(2, sk, 2, 512, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    kwargs = {}
+    if mode == "local":
+        center = torch.arange(sq, device="cuda")[:, None] + sk - sq
+        delta = torch.arange(sk, device="cuda")[None, :] - center
+        kwargs.update(window_size=(63, 11), masks=[(-63 <= delta) & (delta <= 11)] * 2)
+    _check_backward(
+        q, k, v, causal=mode == "causal", deterministic=mode == "deterministic", **kwargs
+    )
+
+
+@_requires_hd512_backward
+@pytest.mark.parametrize("mode", ["softcap", "score_mod", "sink_dlse"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_backward_logits(mode):
+    torch.manual_seed(123)
+    q = torch.randn(2, 147, 6, 512, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(2, 131, 2, 512, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    if mode == "softcap":
+        _check_backward(q, k, v, softcap=1.5, ref_score_mod=lambda s: 1.5 * (s / 1.5).tanh())
+    elif mode == "score_mod":
+        from score_mod_definitions import score_mod_bwd_squared, score_mod_squared
+
+        _check_backward(
+            q,
+            k,
+            v,
+            softmax_scale=0.02,
+            score_mod=score_mod_squared,
+            score_mod_bwd=score_mod_bwd_squared,
+            ref_score_mod=torch.square,
+        )
+    else:
+        # Give the sink appreciable mass, including rows where it is the only visible logit.
+        sink = torch.linspace(2.0, 6.0, 6, device="cuda")
+        _check_backward(
+            q, k, v, causal=True, learnable_sink=sink, with_dlse=True, deterministic=True
+        )
+
+
+@_requires_hd512_backward
+@pytest.mark.parametrize("sq", [33, 259])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_backward_score_aux(sq):
+    """Short 1CTA forward and a fully masked first cluster in 2CTA forward."""
+    from score_mod_definitions import score_mod_bwd_scaled_squared, score_mod_scaled_squared
+
+    torch.manual_seed(132)
+    q = torch.randn(1, sq, 2, 512, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 131, 2, 512, device="cuda", dtype=torch.bfloat16)
+    weights = torch.linspace(0.5, 1.0, 131, device="cuda")
+    _check_backward(
+        q,
+        k,
+        torch.randn_like(k),
+        causal=True,
+        softmax_scale=0.02,
+        score_mod=score_mod_scaled_squared,
+        score_mod_bwd=score_mod_bwd_scaled_squared,
+        aux_tensors=[weights],
+        ref_score_mod=lambda s: weights * s.square(),
+    )
+
+
+@_requires_hd512_backward
+@pytest.mark.parametrize("packed", [False, True], ids=["seqused", "cu_seqused"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_backward_nan_tails(packed):
+    torch.manual_seed(321)
+    lens_q, lens_k = [37, 193, 129], [141, 126, 257]
+    caps_q, caps_k = [47, 207, 160], [152, 159, 285]
+    kwargs = {
+        "seqused_q": _i32(lens_q),
+        "seqused_k": _i32(lens_k),
+        "max_seqlen_q": max(caps_q),
+        "max_seqlen_k": max(caps_k),
+    }
+    if packed:
+        kwargs.update(cu_seqlens_q=_cu(caps_q), cu_seqlens_k=_cu(caps_k))
+
+    def make_input(caps, lens, heads):
+        shape = (sum(caps),) if packed else (len(caps), max(caps))
+        x = torch.full((*shape, heads, 512), math.nan, device="cuda", dtype=torch.bfloat16)
+        rows = []
+        for b, n in enumerate(lens):
+            start = sum(caps[:b])
+            idx = slice(start, start + n) if packed else (b, slice(0, n))
+            rows.append(idx)
+            x[idx].normal_()
+        return x, rows
+
+    q, qi = make_input(caps_q, lens_q, 16)
+    k, ki = make_input(caps_k, lens_k, 2)
+    v, _ = make_input(caps_k, lens_k, 2)
+    # Packed sink reduction must skip both unused rows and inter-sequence scratch padding.
+    sink = torch.linspace(2.0, 6.0, 16, device="cuda") if packed else None
+    _check_backward(
+        q,
+        k,
+        v,
+        varlen=kwargs,
+        rows=list(zip(qi, ki)),
+        causal=True,
+        learnable_sink=sink,
+        with_dlse=packed,
+    )
+
+
+@_requires_hd512_backward
+@pytest.mark.parametrize("stream_rows", [64, 128])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_backward_neighbor_nan(stream_rows):
+    """The first packed sequence must be isolated from the following sequence in all four loads."""
+    from dataclasses import replace
+    from flash_attn.cute.config import BwdHeuristicInputs, select_bwd_config
+
+    torch.manual_seed(431)
+    m, n = 131, 177
+    q, k, v = [
+        torch.randn(rows + 128, h, 512, device="cuda", dtype=torch.bfloat16)
+        for rows, h in ((m, 3), (n, 1), (n, 1))
+    ]
+    dout = torch.randn_like(q)
+    cu_q, cu_k = _cu([m, 128]), _cu([n, 128])
+    kwargs = dict(cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_seqlen_q=m, max_seqlen_k=n)
+    out, lse = flash_attn_varlen_func(q, k, v, return_lse=True, **kwargs)
+    cfg = select_bwd_config(
+        BwdHeuristicInputs(
+            device_arch=fa_interface._get_device_arch(),
+            head_dim=512,
+            head_dim_v=512,
+            num_heads=3,
+            num_heads_kv=1,
+            dtype=str(q.dtype),
+            has_cu_seqlens=True,
+        )
+    )
+    cfg = replace(cfg, tile_m=stream_rows)
+    clean = fa_interface._flash_attn_bwd(q, k, v, out, dout, lse, config=cfg, **kwargs)
+    if is_fake_mode():
+        return
+    q[m:], dout[m:], k[n:], v[n:] = math.nan, math.nan, math.nan, math.nan
+    poisoned = fa_interface._flash_attn_bwd(q, k, v, out, dout, lse, config=cfg, **kwargs)
+    qr, kr, vr = (x[:r].float().requires_grad_() for x, r in zip((q, k, v), (m, n, n)))
+    ref, _ = _ref(qr, kr, vr)
+    grads = torch.autograd.grad(ref, (qr, kr, vr), dout[:m].float())
+    for a, b, target, rows in zip(clean, poisoned, grads, (m, n, n)):
+        assert torch.equal(a[:rows], b[:rows])
+        assert (a[:rows].float() - target).norm() < 0.012 * target.norm()
+
+
+def _make_prefix_mask_mod():
+    import cutlass
+    from cutlass import cute
+
+    from flash_attn.cute import utils
+
+    @cute.jit
+    def prefix_mask(batch, head, q_idx, kv_idx, seqlen_info, aux_tensors):
+        length = utils.scalar_to_ssa(aux_tensors[0][utils.ssa_to_scalar(batch)], cutlass.Int32)
+        return (kv_idx <= q_idx) | (kv_idx < length)
+
+    prefix_mask.__vec_size__ = 1
+    prefix_mask.__prefix_len_aux_idx__ = 0
+    return prefix_mask
+
+
+@_requires_hd512_backward
+@pytest.mark.parametrize("mode", ["mm_prefix", "prefix_len"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_backward_mask_mod(mode):
+    torch.manual_seed(567)
+    lengths, prefixes = [257, 193], [151, 33]
+    cu = _cu(lengths)
+    q = torch.randn(sum(lengths), 16, 512, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(sum(lengths), 2, 512, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    ranges = torch.full((sum(lengths), 2), -1, device="cuda", dtype=torch.int32)
+    rows, masks = [], []
+    for b, (n, prefix) in enumerate(zip(lengths, prefixes)):
+        start = sum(lengths[:b])
+        seq = slice(start, start + n)
+        rows.append((seq, seq))
+        idx = torch.arange(n, device="cuda")
+        allowed = idx[None, :] <= idx[:, None]
+        spans = [(9, 80), (119, 181)] if mode == "mm_prefix" else [(0, prefix)]
+        for lo, hi in spans:
+            ranges[start + lo : start + hi, 0] = lo
+            ranges[start + lo : start + hi, 1] = hi
+            allowed[lo:hi, lo:hi] = True
+        masks.append(allowed)
+    if mode == "mm_prefix":
+        mask, aux = _make_gemma4_mm_prefix_mask_mod(), [ranges, cu]
+    else:
+        mask, aux = _make_prefix_mask_mod(), [_i32(prefixes)]
+    _check_backward(
+        q,
+        k,
+        v,
+        varlen={
+            "cu_seqlens_q": cu,
+            "cu_seqlens_k": cu,
+            "max_seqlen_q": max(lengths),
+            "max_seqlen_k": max(lengths),
+        },
+        rows=rows,
+        masks=masks,
+        mask_mod=mask,
+        aux_tensors=aux,
+    )
 
 
 @pytest.mark.skipif(
@@ -1067,3 +1350,205 @@ def test_mla_hdim64_gqa_decode_kb64(
     err = (out.float() - o_ref).abs().max() / o_ref.abs().max().clamp_min(1e-6)
     assert err.item() < 0.02, f"O relative error {err.item():.2e}"
     assert (lse - lse_ref).abs().max().item() < 1e-3
+
+
+@_requires_hd512_backward
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_backward_edge_contracts(monkeypatch):
+    """Support non-positive softmax_scale and prefix pruning across forced 1CTA and 2CTA
+    forward + 2CTA backward, guard logical-empty KV indexed mask_mod callbacks, respect
+    logical rows on physically empty K with learnable_sink + dlse, and preserve caller-owned
+    inactive rows under seqused."""
+    torch.manual_seed(17)
+    monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_cuda12", False)
+    seen_configs, orig_get_fwd_config = [], fa_interface._get_fwd_config
+
+    def spy_fwd_config(*args, **kwargs):
+        res = orig_get_fwd_config(*args, **kwargs)
+        seen_configs.append(res[0])
+        return res
+
+    monkeypatch.setattr(fa_interface, "_get_fwd_config", spy_fwd_config)
+
+    import cutlass
+    from cutlass import cute
+    from flash_attn.cute import utils
+
+    @cute.jit
+    def k_indexed_prefix_mask(b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+        p = utils.scalar_to_ssa(aux_tensors[0][utils.ssa_to_scalar(b)], cutlass.Int32)
+        allow_k = utils.scalar_to_ssa(aux_tensors[1][utils.ssa_to_scalar(kv_idx)], cutlass.Int32)
+        return ((kv_idx <= q_idx) | (kv_idx < p)) & (allow_k != cutlass.Int32(0))
+
+    k_indexed_prefix_mask.__vec_size__ = 1
+    k_indexed_prefix_mask.__prefix_len_aux_idx__ = 0
+
+    s_len = 193
+    q = torch.randn(1, s_len, 4, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, s_len, 2, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(1, s_len, 2, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    sink_s = torch.tensor([0.75, -0.5, 1.25, 0.0], device="cuda", dtype=torch.float32, requires_grad=True)
+    do = torch.randn_like(q)
+    dl = torch.randn(1, 4, s_len, device="cuda", dtype=torch.float32)
+    prefix_mask = _make_prefix_mask_mod()
+
+    for force_1cta in (False, True):
+        for nonpos_scale in (0.0, -1.0 / math.sqrt(512)):
+            monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", force_1cta)
+            out, lse = flash_attn_func(
+                q, k, v, causal=True, softmax_scale=nonpos_scale, learnable_sink=sink_s, return_lse=True
+            )
+            assert seen_configs[-1].use_2cta_instrs == (not force_1cta)
+            monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", False)
+            grads = torch.autograd.grad((out, lse), (q, k, v, sink_s), (do, dl))
+            if not is_fake_mode():
+                q64 = q.detach().double().requires_grad_(True)
+                k64 = k.detach().double().requires_grad_(True)
+                v64 = v.detach().double().requires_grad_(True)
+                sink64 = sink_s.detach().double().requires_grad_(True)
+                scores = torch.einsum(
+                    "bqhd,bkhd->bhqk", q64, k64.repeat_interleave(2, dim=2)
+                ) * nonpos_scale
+                idx = torch.arange(s_len, device="cuda")
+                scores = scores.masked_fill(idx[None, :] > idx[:, None], -math.inf)
+                full_logits = torch.cat([scores, sink64[None, :, None, None].expand(1, 4, s_len, 1)], dim=-1)
+                lse_ref = torch.logsumexp(full_logits, dim=-1)
+                probs = torch.softmax(full_logits, dim=-1)[..., :s_len]
+                out_ref = torch.einsum("bhqk,bkhd->bqhd", probs, v64.repeat_interleave(2, dim=2))
+                ref_grads = torch.autograd.grad(
+                    (out_ref, lse_ref), (q64, k64, v64, sink64), (do.double(), dl.double())
+                )
+                torch.testing.assert_close(out.float(), out_ref.float(), rtol=2e-2, atol=2e-2)
+                torch.testing.assert_close(lse, lse_ref.float(), rtol=1e-4, atol=1e-4)
+                for g_act, g_ref in zip(grads[:3], ref_grads[:3]):
+                    diff = g_act.float() - g_ref.float()
+                    assert diff.norm() < 0.012 * g_ref.float().norm().clamp_min(1e-6)
+                    assert diff.abs().max() < 0.036 * g_ref.float().abs().max().clamp_min(1e-6)
+                torch.testing.assert_close(grads[3], ref_grads[3].float(), rtol=2e-2, atol=2e-2)
+
+        monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", force_1cta)
+        with pytest.raises(ValueError, match="prefix mask"):
+            flash_attn_func(q, k, v, mask_mod=prefix_mask, aux_tensors=[_i32([4, 8])])
+        for p_val, splits in ((17, 4 if force_1cta else 1), (2**31 - 1, 1)):
+            monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", force_1cta)
+            out_p, lse_p = flash_attn_func(
+                q,
+                k,
+                v,
+                mask_mod=prefix_mask,
+                aux_tensors=[_i32([p_val])],
+                num_splits=splits,
+                return_lse=True,
+            )
+            assert seen_configs[-1].use_2cta_instrs == (not force_1cta)
+            monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", False)
+            grads_p = torch.autograd.grad((out_p, lse_p), (q, k, v), (do, dl))
+            if not is_fake_mode():
+                q64 = q.detach().double().requires_grad_(True)
+                k64 = k.detach().double().requires_grad_(True)
+                v64 = v.detach().double().requires_grad_(True)
+                idx = torch.arange(s_len, device="cuda")
+                scores = torch.einsum(
+                    "bqhd,bkhd->bhqk", q64, k64.repeat_interleave(2, dim=2)
+                ) / math.sqrt(512)
+                scores = scores.masked_fill(
+                    (idx[None, :] > idx[:, None]) & (idx[None, :] >= p_val), -math.inf
+                )
+                lse_ref = torch.logsumexp(scores, dim=-1)
+                out_ref = torch.einsum(
+                    "bhqk,bkhd->bqhd", torch.softmax(scores, dim=-1), v64.repeat_interleave(2, dim=2)
+                )
+                ref_grads = torch.autograd.grad(
+                    (out_ref, lse_ref), (q64, k64, v64), (do.double(), dl.double())
+                )
+                torch.testing.assert_close(out_p.float(), out_ref.float(), rtol=2e-2, atol=2e-2)
+                torch.testing.assert_close(lse_p, lse_ref.float(), rtol=1e-4, atol=1e-4)
+                for g_act, g_ref in zip(grads_p, ref_grads):
+                    torch.testing.assert_close(g_act.float(), g_ref.float(), rtol=3e-2, atol=3e-2)
+
+        # Logical-empty KV batch 0 (seqused_k=[0, 128]) with k-indexed mask_mod must not index -1
+        monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", force_1cta)
+        q_le = torch.randn(2, 128, 4, 512, device="cuda", dtype=torch.bfloat16)
+        k_le = torch.randn(2, 128, 2, 512, device="cuda", dtype=torch.bfloat16)
+        v_le = torch.randn_like(k_le)
+        allow_vec = torch.ones(128, device="cuda", dtype=torch.int32)
+        for sink_opt in (None, sink_s.detach()):
+            out_le, lse_le = fa_interface._flash_attn_fwd(
+                q_le,
+                k_le,
+                v_le,
+                seqused_k=_i32([0, 128]),
+                mask_mod=k_indexed_prefix_mask,
+                aux_tensors=[_i32([32, 32]), allow_vec],
+                learnable_sink=sink_opt,
+                return_lse=True,
+            )[:2]
+            assert seen_configs[-1].use_2cta_instrs == (not force_1cta)
+            if not is_fake_mode():
+                assert (out_le[0] == 0).all()
+                if sink_opt is None:
+                    assert torch.isneginf(lse_le[0]).all()
+                else:
+                    torch.testing.assert_close(
+                        lse_le[0], sink_opt[:, None].expand(4, 128), rtol=1e-4, atol=1e-4
+                    )
+    monkeypatch.setattr(fa_interface.utils, "_fa_disable_2cta_enabled", False)
+
+    if is_fake_mode():
+        return
+
+    # Physically empty K with seqused_q + NaN-padded dlse and preallocated dq sentinel
+    q_e = torch.randn(1, 3, 2, 512, device="cuda", dtype=torch.bfloat16)
+    k_e = torch.empty((1, 0, 1, 512), device="cuda", dtype=torch.bfloat16)
+    v_e = torch.empty_like(k_e)
+    used_q = _i32([1])
+    sink = torch.tensor([1.5, -0.5], device="cuda", dtype=torch.float32)
+    out_e, lse_e = fa_interface._flash_attn_fwd(
+        q_e, k_e, v_e, seqused_q=used_q, learnable_sink=sink, return_lse=True
+    )[:2]
+    dlse_e = torch.tensor([[[1.25, math.nan, math.nan], [-0.75, math.nan, math.nan]]], device="cuda")
+    dq_pre = torch.full_like(q_e, 7.0)
+    dq_res, dk_res, dv_res, dsink_res = fa_interface._flash_attn_bwd(
+        q_e,
+        k_e,
+        v_e,
+        out_e,
+        torch.zeros_like(out_e),
+        lse_e,
+        dq=dq_pre,
+        seqused_q=used_q,
+        learnable_sink=sink,
+        dlse=dlse_e,
+    )
+    assert (dq_res[:, :1] == 0).all() and (dq_res[:, 1:] == 7.0).all()
+    assert dk_res.numel() == 0 and dv_res.numel() == 0
+    torch.testing.assert_close(dsink_res, torch.tensor([1.25, -0.75], device="cuda"))
+
+    # Non-empty backward with preallocated dq/dk/dv preserves caller sentinels outside seqused
+    q_s = torch.randn(1, 64, 4, 512, device="cuda", dtype=torch.bfloat16)
+    k_s = torch.randn(1, 64, 2, 512, device="cuda", dtype=torch.bfloat16)
+    v_s = torch.randn_like(k_s)
+    sq_used, sk_used = _i32([19]), _i32([23])
+    out_s, lse_s = fa_interface._flash_attn_fwd(
+        q_s, k_s, v_s, seqused_q=sq_used, seqused_k=sk_used, return_lse=True
+    )[:2]
+    dq_buf = torch.full_like(q_s, -3.5)
+    dk_buf = torch.full_like(k_s, -4.5)
+    dv_buf = torch.full_like(v_s, -5.5)
+    fa_interface._flash_attn_bwd(
+        q_s,
+        k_s,
+        v_s,
+        out_s,
+        torch.randn_like(out_s),
+        lse_s,
+        dq=dq_buf,
+        dk=dk_buf,
+        dv=dv_buf,
+        seqused_q=sq_used,
+        seqused_k=sk_used,
+    )
+    assert (dq_buf[:, 19:] == -3.5).all()
+    assert (dk_buf[:, 23:] == -4.5).all()
+    assert (dv_buf[:, 23:] == -5.5).all()
+
