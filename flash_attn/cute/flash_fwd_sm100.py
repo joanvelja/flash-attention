@@ -475,6 +475,7 @@ class FlashAttentionForwardSm100:
         if self.use_s_ping_pong:
             assert self.q_stage == 1, "S ping-pong requires q_stage == 1 (one Q tile per CTA)"
             assert self.head_dim_padded in (64, 128, 256) and self.n_block_size == 128
+            assert self.use_tma_KV, "S ping-pong requires TMA KV"
         # S/P/O pipeline depth: two ping-pong TMEM slots for S/P, else one per Q stage
         self.s_p_o_stage = 2 if self.use_s_ping_pong else self.q_stage
 
@@ -2487,6 +2488,8 @@ class FlashAttentionForwardSm100:
                     # Block i uses S/P slot i & 1; the slot's barrier phase flips on each reuse.
                     pipeline_q.consumer_wait_w_index_phase(0, mma_q_consumer_phase)
                     pipeline_kv.consumer_wait(mma_kv_consumer_state)
+                    if const_expr(not self.use_tma_Q):
+                        cute.arch.fence_view_async_shared()
                     sK_cur = self.kv_smem_stage(sK, mma_kv_consumer_state)
                     self.mma_ping_pong_qk(gemm_Si, pipeline_s_p_o, sK_cur, mma_pv_count)
                     mma_q_consumer_phase ^= 1
@@ -2531,6 +2534,9 @@ class FlashAttentionForwardSm100:
                         # 2. wait for K0
                         if const_expr(stage == 0):
                             pipeline_kv.consumer_wait(mma_kv_consumer_state)
+                        # cp.async (generic proxy) -> tcgen05 (async proxy) needs a proxy fence
+                        if const_expr(not self.use_tma_Q or (stage == 0 and not self.use_tma_KV)):
+                            cute.arch.fence_view_async_shared()
                         Ki_index, Ki_phase = mma_kv_consumer_state.index, mma_kv_consumer_state.phase
                         tSrKi = tSrK[None, None, None, Ki_index]
                         # We don't need to acquire empty S0 / S1.
@@ -2572,6 +2578,8 @@ class FlashAttentionForwardSm100:
                         # GEMM_PV00 (P0 * V0 -> O0_partial), O0 needs to be accumulated in the seqlen_kv loop
                         # 1. wait for V0
                         pipeline_kv.consumer_wait(mma_kv_consumer_state)
+                        if const_expr(not self.use_tma_KV):
+                            cute.arch.fence_view_async_shared()
                         mma_kv_release_state = mma_kv_consumer_state.clone()
                         for stage in cutlass.range_constexpr(self.q_stage):
                             # 2. acquire corrected O0/O1_partial and P0 / P1
@@ -2606,6 +2614,8 @@ class FlashAttentionForwardSm100:
                             if const_expr(stage == 0):
                                 mma_kv_consumer_state.advance()
                                 pipeline_kv.consumer_wait(mma_kv_consumer_state)
+                                if const_expr(not self.use_tma_KV):
+                                    cute.arch.fence_view_async_shared()
                             Ki_index, Ki_phase = mma_kv_consumer_state.index, mma_kv_consumer_state.phase
                             # 2. gemm
                             # Don't need to wait for the softmax warp to have finished reading the previous
@@ -2654,6 +2664,8 @@ class FlashAttentionForwardSm100:
                     # GEMM_PV00 (P0 * V0 -> O0_partial), O0 needs to be accumulated in the seqlen_kv loop
                     # 1. wait for V0
                     pipeline_kv.consumer_wait(mma_kv_consumer_state)
+                    if const_expr(not self.use_tma_KV):
+                        cute.arch.fence_view_async_shared()
                     for stage in cutlass.range_constexpr(self.q_stage):
                         # 2. acquire corrected Oi_partial and Pi
                         pipeline_s_p_o.producer_acquire_w_index_phase(stage, P_full_O_rescaled_phase)

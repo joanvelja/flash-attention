@@ -931,6 +931,7 @@ class dQdQvGemmKernelH64:
                 for k_tile in cutlass.range(k_tile_cnt, unroll=1):
                     pipeline_dS.consumer_wait(consumer_state_dS)
                     pipeline_KV.consumer_wait(consumer_state_KV)
+                    cute.arch.fence_proxy("async.shared", space="cta")
                     dS_stage = consumer_state_dS.index
                     KV_stage = consumer_state_KV.index
 
