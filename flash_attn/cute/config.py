@@ -3798,6 +3798,14 @@ def select_sm90_bwd_tile(
             SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=False,
             AtomLayoutMSdP=1, AtomLayoutNdKV=2, AtomLayoutMdQ=1,
         )
+    elif head_dim == head_dim_v == 512:
+        return dict(
+            tile_m=64, tile_n=32,
+            num_stages_Q=1, num_stages_dO=1, num_stages_PdS=2,
+            SdP_swapAB=False, dKV_swapAB=True, dQ_swapAB=False,
+            AtomLayoutMSdP=1, AtomLayoutNdKV=1, AtomLayoutMdQ=1,
+            dQ_single_wg=False,
+        )
     # hdim 256. The smem dQaccum staging buffer (64 KB) leaves no room for the C++ FA3
     # tile (64x80, 2-stage Q); 64x48 is the largest tile_n that fits a 2-stage Q pipeline,
     # and dKV_swapAB (hdim on WGMMA's M axis) is what allows tile_n=48. It also rounds
@@ -4102,7 +4110,8 @@ def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> i
         (config.tile_m * tile_hdimv * dO_stage * element_bytes, 1024),  # sdO
         (0 if mma_dkv_is_rs else PdS_bytes, 1024),  # sP
         (PdS_bytes, 1024),  # sdS
-        (4 * config.tile_m * tile_hdim, 1024),  # sdQaccum (fp32)
+        # Split dQ stores through sQ. dKV has both P and dS, so it sets the peak.
+        (0 if tile_hdim == tile_hdimv == 512 else 4 * config.tile_m * tile_hdim, 1024),
     )
     total = 0
     for size, align in buffers:
@@ -4123,7 +4132,15 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
     if inputs.qhead_per_kvhead > 1 and inputs.head_dim != inputs.head_dim_v:
         raise ValueError("SM90 GQA backward requires head_dim == head_dim_v")
     Q_stage = config.num_stages_Q
-    if config.num_stages_dO not in (1, Q_stage) or config.num_stages_PdS not in (1, Q_stage):
+    if inputs.head_dim == inputs.head_dim_v == 512:
+        if inputs.use_block_sparsity:
+            raise ValueError("SM90 head_dim=512 split backward does not support block sparsity")
+        required = select_sm90_bwd_tile(512, 512, inputs.causal, inputs.local, None)
+        required.update(num_threads=384, V_in_regs=False)
+        for field, expected in required.items():
+            if getattr(config, field) != expected:
+                raise ValueError(f"SM90 head_dim=512 split backward requires {field}={expected}")
+    elif config.num_stages_dO not in (1, Q_stage) or config.num_stages_PdS not in (1, Q_stage):
         raise ValueError(
             f"SM90 backward needs dO and PdS stages of 1 or num_stages_Q={Q_stage}, got "
             f"{(config.num_stages_dO, config.num_stages_PdS)}"
