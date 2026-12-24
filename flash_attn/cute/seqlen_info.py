@@ -101,6 +101,7 @@ class SeqlenInfoQK:
     has_seqused_q: cutlass.Constexpr[bool]
     has_seqused_k: cutlass.Constexpr[bool]
     has_cu_block_idx_offsets: cutlass.Constexpr[bool] = False
+    prefix_len: Optional[Int32] = None
 
     @staticmethod
     def create(
@@ -113,6 +114,7 @@ class SeqlenInfoQK:
         mSeqUsedK: Optional[cute.Tensor] = None,
         mCuTotalMBlocks: Optional[cute.Tensor] = None,
         mCuBlockIdxOffsets: Optional[cute.Tensor] = None,
+        mPrefixLen: Optional[cute.Tensor] = None,
         tile_m: cutlass.Constexpr[Int32] = 128,
         tile_n: cutlass.Constexpr[Int32] = 128,
     ):
@@ -151,6 +153,7 @@ class SeqlenInfoQK:
             if const_expr(mCuBlockIdxOffsets is not None)
             else m_block_offset * num_n_blocks
         )
+        prefix_len = None if const_expr(mPrefixLen is None) else mPrefixLen[batch_idx]
         return SeqlenInfoQK(
             offset_q,
             offset_k,
@@ -166,6 +169,7 @@ class SeqlenInfoQK:
             has_seqused_q=mSeqUsedQ is not None,
             has_seqused_k=mSeqUsedK is not None,
             has_cu_block_idx_offsets=mCuBlockIdxOffsets is not None,
+            prefix_len=prefix_len,
         )
 
     def offset_batch_Q(
@@ -265,6 +269,7 @@ class SeqlenInfoQKNewK:
     seqlen_k_new: Int32
     seqlen_k: Int32
     seqlen_rotary: Int32
+    prefix_len: Optional[Int32] = None
 
     @staticmethod
     def create(

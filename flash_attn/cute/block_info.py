@@ -40,6 +40,15 @@ class BlockInfo:
             n_idx = m_idx_max + seqlen_info.seqlen_k - seqlen_info.seqlen_q
             n_idx_right = n_idx if const_expr(self.is_causal) else n_idx + self.window_size_right
             n_block_max = min(n_block_max, cute.ceil_div(n_idx_right, self.tile_n))
+        elif const_expr(seqlen_info.prefix_len is not None):
+            if seqlen_info.seqlen_q == seqlen_info.seqlen_k:
+                m_idx_max = (m_block + 1) * self.tile_m
+                if const_expr(self.qhead_per_kvhead_packgqa > 1):
+                    m_idx_max = cute.ceil_div(m_idx_max, self.qhead_per_kvhead_packgqa)
+                n_idx_right = cutlass.max(
+                    m_idx_max, cutlass.min(seqlen_info.prefix_len, seqlen_info.seqlen_k)
+                )
+                n_block_max = min(n_block_max, cute.ceil_div(n_idx_right, self.tile_n))
         n_block_min = 0
         if const_expr(self.is_local and self.window_size_left is not None):
             m_idx_min = m_block * self.tile_m
@@ -91,6 +100,11 @@ class BlockInfo:
             m_idx = n_idx_min + seqlen_info.seqlen_q - seqlen_info.seqlen_k
             m_idx_right = m_idx if const_expr(self.is_causal) else m_idx - self.window_size_right
             m_block_min = max(m_block_min, (m_idx_right * g) // self.tile_m)
+        elif const_expr(seqlen_info.prefix_len is not None):
+            if seqlen_info.seqlen_q == seqlen_info.seqlen_k:
+                n_idx_min = n_block * self.tile_n
+                if n_idx_min >= seqlen_info.prefix_len:
+                    m_block_min = max(m_block_min, (n_idx_min * g) // self.tile_m)
         if const_expr(self.is_local and self.window_size_left is not None):
             n_idx_max = (n_block + 1) * self.tile_n
             m_idx = n_idx_max + seqlen_info.seqlen_q - seqlen_info.seqlen_k
@@ -181,4 +195,13 @@ class BlockInfo:
             if const_expr(self.window_size_right is not None):
                 n_idx_right += self.window_size_right
             n_block_max = min(n_block_max, cute.ceil_div(n_idx_right, self.tile_n))
+        elif const_expr(seqlen_info.prefix_len is not None):
+            if seqlen_info.seqlen_q == seqlen_info.seqlen_k:
+                m_idx_max = (m_block + 1) * self.tile_m
+                if const_expr(self.qhead_per_kvhead_packgqa > 1):
+                    m_idx_max = cute.ceil_div(m_idx_max, self.qhead_per_kvhead_packgqa)
+                n_idx_right = cutlass.max(
+                    m_idx_max, cutlass.min(seqlen_info.prefix_len, seqlen_info.seqlen_k)
+                )
+                n_block_max = min(n_block_max, cute.ceil_div(n_idx_right, self.tile_n))
         return n_block_max
