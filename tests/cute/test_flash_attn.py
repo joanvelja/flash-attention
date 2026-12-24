@@ -5334,3 +5334,178 @@ def test_flash_attn_sm90_backward_postprocess_wg3(tile_m, d, dv, dtype):
     ):
         assert actual.isfinite().all(), name
         check_tensor_vs_ref(name, actual, reference, baseline)
+
+
+@pytest.mark.skipif(not IS_SM90, reason="SM90 non-positive softmax_scale")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("softmax_scale", [0.0, -0.25])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("has_sink", [False, True])
+@pytest.mark.parametrize("varlen", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_sm90_nonpositive_softmax_scale(
+    dtype, softmax_scale, causal, has_sink, varlen
+):
+    """softmax_scale <= 0 must pre-scale scores before masking so masked -inf stays -inf,
+    row_max tracks the true maximum of scaled logits, and empty rows produce finite outputs/grads."""
+    torch.manual_seed(42)
+    device = "cuda"
+    nheads, nheads_kv, d = 4, 2, 128
+    # Include unaligned lengths, multi-tile (>128) lengths so both intra_wg_overlap half-blocks and
+    # mainloop n-blocks run, and an empty KV sequence / causal masked prefix row (seqlen_q > seqlen_k).
+    seqlens_q = [193, 64, 33] if varlen else [193, 193]
+    seqlens_k = [257, 0, 17] if varlen else [160, 160]
+
+    sink = (
+        torch.randn(nheads, device=device, dtype=torch.float32, requires_grad=True)
+        if has_sink
+        else None
+    )
+
+    if varlen:
+        total_q, total_k = sum(seqlens_q), sum(seqlens_k)
+        q = torch.randn(total_q, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(total_k, nheads_kv, d, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn(total_k, nheads_kv, d, device=device, dtype=dtype, requires_grad=True)
+        cu_q = torch.tensor(
+            [0] + list(itertools.accumulate(seqlens_q)), device=device, dtype=torch.int32
+        )
+        cu_k = torch.tensor(
+            [0] + list(itertools.accumulate(seqlens_k)), device=device, dtype=torch.int32
+        )
+        out, lse = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max(seqlens_q),
+            max_seqlen_k=max(seqlens_k),
+            softmax_scale=softmax_scale,
+            causal=causal,
+            learnable_sink=sink,
+            return_lse=True,
+        )
+    else:
+        b, sq, sk = len(seqlens_q), seqlens_q[0], seqlens_k[0]
+        q = torch.randn(b, sq, nheads, d, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(b, sk, nheads_kv, d, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn(b, sk, nheads_kv, d, device=device, dtype=dtype, requires_grad=True)
+        out, lse = flash_attn_func(
+            q,
+            k,
+            v,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            learnable_sink=sink,
+            return_lse=True,
+        )
+
+    dout = torch.randn_like(out)
+    inputs = (q, k, v) + ((sink,) if has_sink else ())
+    grads = torch.autograd.grad(out, inputs, dout)
+    if is_fake_mode():
+        return
+
+    assert torch.isfinite(out).all()
+    for name, g in zip(("dq", "dk", "dv", "dsink"), grads):
+        assert torch.isfinite(g).all(), f"{name} has NaN/Inf"
+    if softmax_scale == 0.0:
+        assert (grads[0] == 0).all() and (grads[1] == 0).all()
+
+    # Exact FP64 reference and low-precision eager reference per sequence
+    group = nheads // nheads_kv
+    cu_q_b = [0] + list(itertools.accumulate(seqlens_q))
+    cu_k_b = [0] + list(itertools.accumulate(seqlens_k))
+
+    def _run_ref(q_in, k_in, v_in, sink_in, low_prec: bool):
+        work_dtype = q_in.dtype
+        outs_acc, lses_acc = [], []
+        for i, (sq, sk) in enumerate(zip(seqlens_q, seqlens_k)):
+            qi = q_in[cu_q_b[i] : cu_q_b[i + 1]] if varlen else q_in[i]
+            ki = k_in[cu_k_b[i] : cu_k_b[i + 1]] if varlen else k_in[i]
+            vi = v_in[cu_k_b[i] : cu_k_b[i + 1]] if varlen else v_in[i]
+            ki_exp = ki.repeat_interleave(group, dim=1)
+            vi_exp = vi.repeat_interleave(group, dim=1)
+            if sk == 0:
+                o_doc = torch.zeros((sq, nheads, d), device=device, dtype=work_dtype)
+                lse_doc = (
+                    sink_in.to(torch.float64 if not low_prec else torch.float32)
+                    .view(nheads, 1)
+                    .expand(nheads, sq)
+                    if has_sink
+                    else torch.full(
+                        (nheads, sq),
+                        float("-inf"),
+                        device=device,
+                        dtype=torch.float64 if not low_prec else torch.float32,
+                    )
+                )
+            else:
+                if low_prec:
+                    s = torch.einsum("thd,shd->hts", qi, (ki_exp.float() * softmax_scale).to(work_dtype)).float()
+                else:
+                    s = torch.einsum("thd,shd->hts", qi, ki_exp) * softmax_scale
+                valid = torch.ones((sq, sk), device=device, dtype=torch.bool)
+                if causal:
+                    r_idx = torch.arange(sq, device=device)[:, None]
+                    c_idx = torch.arange(sk, device=device)[None, :]
+                    valid = c_idx <= r_idx + (sk - sq)
+                s = s.masked_fill(~valid[None, :, :], float("-inf"))
+                if has_sink:
+                    s_sink = sink_in.to(s.dtype).view(nheads, 1, 1).expand(nheads, sq, 1)
+                    s_all = torch.cat([s_sink, s], dim=-1)
+                    lse_doc = torch.logsumexp(s_all, dim=-1)
+                    p = torch.softmax(s_all, dim=-1)[..., 1:]
+                else:
+                    has_key = valid.any(dim=-1)
+                    lse_doc = torch.where(
+                        has_key[None, :],
+                        torch.logsumexp(s, dim=-1),
+                        torch.full((nheads, sq), float("-inf"), device=device, dtype=s.dtype),
+                    )
+                    p = torch.where(
+                        has_key[None, :, None],
+                        torch.softmax(s, dim=-1),
+                        torch.zeros_like(s),
+                    )
+                if low_prec:
+                    p = p.to(work_dtype)
+                o_doc = torch.einsum("hts,shd->thd", p, vi_exp)
+            outs_acc.append(o_doc)
+            lses_acc.append(lse_doc)
+        out_cat = torch.cat(outs_acc, dim=0) if varlen else torch.stack(outs_acc, dim=0)
+        lse_cat = torch.cat(lses_acc, dim=-1) if varlen else torch.stack(lses_acc, dim=0)
+        return out_cat, lse_cat
+
+    q64, k64, v64 = [x.detach().double().requires_grad_() for x in (q, k, v)]
+    sink64 = sink.detach().double().requires_grad_() if has_sink else None
+    ref_inputs = (q64, k64, v64) + ((sink64,) if has_sink else ())
+    out_ref, lse_ref = _run_ref(q64, k64, v64, sink64, low_prec=False)
+    ref_grads = torch.autograd.grad(out_ref, ref_inputs, dout.double())
+
+    q_pt, k_pt, v_pt = [x.detach().clone().requires_grad_() for x in (q, k, v)]
+    sink_pt = sink.detach().clone().requires_grad_() if has_sink else None
+    pt_inputs = (q_pt, k_pt, v_pt) + ((sink_pt,) if has_sink else ())
+    out_pt, _ = _run_ref(q_pt, k_pt, v_pt, sink_pt, low_prec=True)
+    pt_grads = torch.autograd.grad(out_pt, pt_inputs, dout)
+
+    valid_lse = torch.isfinite(lse_ref)
+    assert torch.isneginf(lse[~valid_lse]).all()
+    if valid_lse.any():
+        torch.testing.assert_close(lse[valid_lse].double(), lse_ref[valid_lse], rtol=1e-3, atol=1e-2)
+    for name, actual, reference, eager in zip(
+        ("out", "dq", "dk", "dv"),
+        (out, *grads[:3]),
+        (out_ref, *ref_grads[:3]),
+        (out_pt, *pt_grads[:3]),
+    ):
+        error = (actual.double() - reference).abs()
+        eager_error = (eager.double() - reference).abs()
+        rounding = 2 * torch.finfo(dtype).eps * reference.abs()
+        check_tensor_vs_ref(
+            name, actual.double(), reference, eager.double(), atol=rounding.max().item() + 1e-5
+        )
+        assert error.mean() <= 2 * eager_error.mean() + rounding.mean() + 1e-5, name
+    if has_sink:
+        check_dsink_vs_ref(grads[3].double(), ref_grads[3], pt_grads[3].double(), atol=1e-4)
