@@ -111,9 +111,9 @@ def _get_sm100_backend_override() -> Optional[bool]:
 def _get_max_splitkv_partial_bytes_override(default: int) -> Optional[int]:
     """Parse `FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES` on each call.
 
-        unset, "", or "auto" -> default
-        "0" or "none"        -> None (no cap)
-        "4294967296"         -> 4294967296 (4 GiB)
+    unset, "", or "auto" -> default
+    "0" or "none"        -> None (no cap)
+    "4294967296"         -> 4294967296 (4 GiB)
     """
     raw_value = os.getenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES")
     if raw_value is None:
@@ -243,6 +243,22 @@ def hash_callable(
         hasher.update(f"{attr}={val!r}".encode())
 
     return hasher.hexdigest()
+
+
+def create_hd512_window_mask(left, right):
+    """Express a bottom-right aligned window in the hd512 forward mask path."""
+
+    @cute.jit
+    def window(batch, head, q, k, seqlen, tensors, scalars=None):
+        center = q + scalar_to_ssa(seqlen.seqlen_k - seqlen.seqlen_q, Int32)
+        keep = k >= 0
+        if const_expr(left is not None):
+            keep = keep & (k >= center - left)
+        if const_expr(right is not None):
+            keep = keep & (k <= center + right)
+        return keep
+
+    return window
 
 
 def create_softcap_scoremod(softcap_val):

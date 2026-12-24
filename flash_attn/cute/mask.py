@@ -659,7 +659,9 @@ class AttentionMask:
             assert vec_size % 32 == 0 or 32 % vec_size == 0, (
                 "vec_size must divide 32 or be a multiple of 32"
             )
-            if const_expr(vec_size == 1):
+            if self.seqlen_q == 0 or self.seqlen_k == 0:
+                acc_S.fill(-Float32.inf)
+            elif const_expr(vec_size == 1):
                 self.apply_mask_mod_sm100_scalar(
                     acc_S,
                     tScS_t2r,

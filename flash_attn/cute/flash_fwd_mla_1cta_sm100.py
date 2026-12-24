@@ -178,7 +178,7 @@ class FlashAttentionMLAForward1CtaSm100:
         #   TMA dim): rows are gathered per-row instead (cp.async for Q/Qv, plain
         #   stores for O/LSE).
         self.pack_gqa = pack_gqa and qhead_per_kvhead > 1
-        assert qhead_per_kvhead <= 128, "qhead_per_kvhead > 128 is not supported"
+        assert not self.pack_gqa or qhead_per_kvhead <= 128, "at most 128 packed Q heads"
         # NB: 64 here is cta_tile_m, which is assigned further down in __init__.
         self.pack_gqa_tma = self.pack_gqa and 64 % qhead_per_kvhead == 0
         self.use_tma_QQv = not self.pack_gqa or self.pack_gqa_tma

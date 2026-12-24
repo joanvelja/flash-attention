@@ -1023,13 +1023,10 @@ def _flash_attn_fwd(
     mla_1cta_kb64 = mla_kernel == "1cta_kb64"
     use_swapab = mla_kernel is None and config.use_swapab
     use_hd512 = arch // 10 in [10, 11] and qv is None and head_dim == 512 and head_dim_v == 512
-    if use_hd512:
-        if requires_grad:
-            raise ValueError("SM100 hd512 backward is not supported yet (forward-only)")
-        if softcap is not None or score_mod is not None:
-            raise ValueError("SM100 hd512 does not yet support score_mod or softcap")
-        if local:
-            raise ValueError("SM100 hd512 does not yet support local sliding window; use mask_mod")
+    if use_hd512 and requires_grad and (arch not in (100, 103) or page_table is not None):
+        raise ValueError("hd512 backward requires SM100/SM103 and unpaged K/V")
+    if use_hd512 and local:
+        mask_mod = utils.create_hd512_window_mask(window_size_left, window_size_right)
     use_hd512_2cta = use_hd512 and config.use_2cta_instrs
     use_sm120_hd512 = arch // 10 == 12 and qv is None and head_dim == 512 and head_dim_v == 512
     use_sm120_hd512_mla = arch // 10 == 12 and qv is not None and head_dim == 128 and head_dim_v == 512
@@ -1070,9 +1067,10 @@ def _flash_attn_fwd(
     mask_mod_hash = utils.hash_callable(mask_mod) if mask_mod is not None else False
     prefix_idx = (
         _prefix_len_aux_index(mask_mod, aux_tensors, batch_size, device)
-        if arch // 10 == 9 and mask_mod is not None and not use_block_sparsity
+        if mask_mod is not None and ((arch // 10 == 9 and not use_block_sparsity) or use_hd512)
         else None
     )
+    prescale_scores = use_hd512 and score_mod is None and softmax_scale <= 0.0
 
     if use_block_sparsity:
         assert qv is None, "block sparsity is not supported with qv"
@@ -1366,6 +1364,7 @@ def _flash_attn_fwd(
         score_mod_hash,
         mask_mod_hash,
         prefix_idx,
+        prescale_scores,
         use_block_sparsity,
         block_sparse_broadcast_pattern,
         tensor_broadcast_patterns,
@@ -1632,6 +1631,9 @@ def _flash_attn_fwd(
                     use_clc_scheduler=config.use_clc_scheduler,
                     separate_kv=True,
                     mask_mod=mask_mod,
+                    score_mod=score_mod,
+                    prescale_scores=prescale_scores,
+                    prefix_idx=prefix_idx,
                 )
             elif use_hd512:
                 fa_fwd = FlashAttentionForwardHd512Sm100(
@@ -1647,6 +1649,9 @@ def _flash_attn_fwd(
                     is_split_kv=is_split_kv,
                     paged_kv_tma=paged_kv_tma,
                     mask_mod=mask_mod,
+                    score_mod=score_mod,
+                    prescale_scores=prescale_scores,
+                    prefix_idx=prefix_idx,
                 )
             else:
                 fwd_cls = FlashAttentionForwardSm100
@@ -2503,7 +2508,7 @@ def _flash_attn_bwd(
         # Match the normal path even when a whole operand is empty. Caller-owned
         # padding is outside the store domain and must not contribute to dSink.
         def valid_rows(x, cu, used):
-            if x.numel() == 0 or (cu is None and used is None):
+            if x.numel() == 0 or (cu is None and used is None) or fake_mode:
                 return None
             rows = torch.arange(x.shape[-3], device=x.device, dtype=torch.int32)
             if cu is None:
@@ -2644,9 +2649,10 @@ def _flash_attn_bwd(
     ]
 
     use_block_sparsity = block_sparse_tensors is not None
+    split_hd512 = arch in (100, 103) and head_dim == head_dim_v == 512
     bwd_prefix_idx = (
         _prefix_len_aux_index(mask_mod, aux_tensors, batch_size, q.device)
-        if arch // 10 == 9 and mask_mod is not None and not use_block_sparsity
+        if mask_mod is not None and ((arch // 10 == 9 and not use_block_sparsity) or split_hd512)
         else None
     )
     seqlen_q_rounded = (seqlen_q + tile_m - 1) // tile_m * tile_m
@@ -2737,17 +2743,20 @@ def _flash_attn_bwd(
     device = q.device
     out_torch_dtype = q.dtype
 
-    if dq is None:
+    dq_supplied = dq is not None
+    if not dq_supplied:
         dq = torch.empty_like(q)
     else:
         _validate_tensor(dq, "dq", q.shape, out_torch_dtype, device)
 
-    if dk is None:
+    dk_supplied = dk is not None
+    if not dk_supplied:
         dk = torch.empty_like(k)
     else:
         _validate_tensor(dk, "dk", k.shape, out_torch_dtype, device)
 
-    if dv is None:
+    dv_supplied = dv is not None
+    if not dv_supplied:
         dv = torch.empty_like(v)
     else:
         _validate_tensor(dv, "dv", v.shape, out_torch_dtype, device)
@@ -2757,7 +2766,7 @@ def _flash_attn_bwd(
 
     # Per-head scratch (dq_accum, dpsum, lse_log2, dQ_semaphore): a pack stores it per scratch
     # head (num_head / pack_factor) with pack_factor rows per token (NOTE [bwd pack_gqa]).
-    # Except for SM90 split backward (direct dQ store), dq_accum holds FP32 dQ: 4 bytes per Q row
+    # Except for SM90/SM100 split hd512 (direct dQ store), dq_accum holds FP32 dQ: 4 bytes per Q row
     # (rounded up to tile_m, plus one tile of slack per sequence when packed) per head per padded
     # head-dim element, 2 GiB for 32k tokens of 64 heads at hdim 256; the postprocess converts
     # it to dq.
@@ -2775,7 +2784,7 @@ def _flash_attn_bwd(
             // tile_m * tile_m
         )
         scratch_shape = (scratch_heads, total_q_rows_rounded_padded)
-    dq_accum = None if split_sm90 else torch.empty(
+    dq_accum = None if (split_sm90 or split_hd512) else torch.empty(
         *scratch_shape[:-1], scratch_shape[-1] * head_dim_rounded,
         dtype=torch.float32, device=device,
     )
@@ -2827,7 +2836,7 @@ def _flash_attn_bwd(
 
     dtype = torch2cute_dtype_map[q.dtype]
 
-    if deterministic and not split_sm90:
+    if deterministic and not (split_sm90 or split_hd512):
         # one slot per (scratch head, m block of scratch rows)
         dQ_semaphore = torch.zeros(
             batch_size, scratch_heads, seqlen_q_rows_rounded // tile_m, cluster_size,
@@ -2858,7 +2867,7 @@ def _flash_attn_bwd(
                 qhead_per_kvhead=bwd_pack_factor,
                 pack_gqa=bwd_pack_gqa,
             )
-        if cu_seqlens_k is not None or seqused_k is not None:
+        if not split_hd512 and (cu_seqlens_k is not None or seqused_k is not None):
             cu_total_m_blocks_k, _ = _compute_tile_cumsum(
                 cu_seqlens=cu_seqlens_k,
                 seqused=seqused_k,
@@ -2866,7 +2875,11 @@ def _flash_attn_bwd(
                 cluster_shape_m=cluster_size,
             )
 
-    dsink = torch.empty_like(learnable_sink) if learnable_sink is not None else None
+    if split_hd512 and learnable_sink is not None:
+        # The sink reduction visits the whole padded stats allocation, including
+        # gaps between packed sequences and inactive seqused tiles.
+        dpsum.zero_()
+        lse_log2.fill_(float("inf"))
 
     # Preprocess kernel: compute (o * dout).sum(dim=-1) - dLSE, lse * log2_e, and zero out dq_accum.
     _bwd_preprocess(
@@ -2961,6 +2974,72 @@ def _flash_attn_bwd(
         split_sm90 and cu_total_m_blocks_q is not None,
     )
 
+    if split_hd512:
+        from flash_attn.cute.flash_bwd_hd512_sm100 import FlashAttentionBackwardHd512Sm100
+
+        workspace = None
+        if any(t is not None for t in (cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)):
+            # Both launches use the same slots in stream order. Two stationary
+            # inputs, two streamed inputs and up to two transposed views.
+            n_ctas = 2 * max(
+                (total_q // 128 + batch_size) * num_head,
+                (total_k // 128 + batch_size) * num_head_kv,
+            )
+            workspace = torch.empty((n_ctas, 6, 16), dtype=torch.int64, device=device)
+        compile_key += (
+            get_broadcast_dims(dq),
+            get_broadcast_dims(dk),
+            get_broadcast_dims(dv),
+        )
+        compiled = _flash_attn_bwd.compile_cache.get(compile_key)
+        tensors = (q, k, v, dout, lse_log2, dpsum, dq, dk, dv)
+        lengths = (cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)
+        if compiled is None:
+            op = FlashAttentionBackwardHd512Sm100(
+                tile_m, qhead_per_kvhead, causal, score_mod, score_mod_bwd, mask_mod, bwd_prefix_idx
+            )
+            # As in the hd512 forward, -O2 reduces register pressure in the dKV mainloop.
+            compiled = cute.compile(
+                op,
+                *(to_cute_tensor(x) for x in tensors),
+                softmax_scale,
+                *(to_cute_tensor(x, assumed_align=4) for x in lengths),
+                window_size_left,
+                window_size_right,
+                AuxData(
+                    [to_cute_aux_tensor(t) for t in aux_tensors] if aux_tensors else None,
+                    aux_scalars,
+                ),
+                to_cute_tensor(workspace, assumed_align=128, leading_dim=2),
+                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options=_compile_options("-O2"),
+            )
+            _flash_attn_bwd.compile_cache[compile_key] = compiled
+        if not fake_mode:
+            if not dq_supplied and (seqused_q is not None or cu_seqlens_q is not None):
+                dq.zero_()
+            if seqused_k is not None or cu_seqlens_k is not None:
+                if not dk_supplied:
+                    dk.zero_()
+                if not dv_supplied:
+                    dv.zero_()
+            compiled(
+                *(x.detach() for x in tensors),
+                softmax_scale,
+                *lengths,
+                window_size_left,
+                window_size_right,
+                AuxData(aux_tensors, aux_scalars),
+                workspace,
+            )
+        if learnable_sink is None:
+            return dq, dk, dv
+        sink = learnable_sink.float().unsqueeze(-1)
+        terms = torch.exp2(sink * utils.LOG2_E - lse_log2) * dpsum
+        dsink = -terms.sum(dim=(0, 2) if terms.ndim == 3 else 1)
+        return dq, dk, dv, dsink.to(learnable_sink.dtype)
+
+    dsink = torch.empty_like(learnable_sink) if learnable_sink is not None else None
     # Bound ragged TMA loads with per-CTA descriptors: K/V and Q/dO on SM90 and SM100.
     # Each participating load atom needs one 128-byte slot per physical CTA.
     ragged_q = cu_seqlens_q is not None or seqused_q is not None
@@ -4346,6 +4425,10 @@ def flash_attn_func(
         an offset, e.g. (3, -2) selects [i - 3, i - 2] for sq = sk; a window may be empty.
         causal=True replaces the right side with 0 (it does not intersect with it).
         A mask_mod replaces both causal and window_size, in the forward and in the backward.
+        For SM100/SM103 hd512 forward and backward, set mask_mod.__prefix_len_aux_idx__ = i
+        only if the mask on square sequences never keeps k >= max(q + 1, aux_tensors[i][b]).
+        This optional int32 vector of prefix lengths permits skipping fully masked tiles.
+        Without the annotation, custom masks visit every tile.
 
     block_sparse_tensors / block_sparse_tensors_bwd: in training (autograd backward),
         supplying only one direction's block lists without a mask_mod raises ValueError
@@ -4460,6 +4543,8 @@ def flash_attn_varlen_func(
         window_size: (left, right); per sequence, query row i attends to keys
             [i + sk - sq - left, i + sk - sq + right]. None or -1 on a side means unbounded; any
             other negative value is an offset (see flash_attn_func).
+        mask_mod: for the optional hd512 prefix-length annotation and its contract,
+            see flash_attn_func. Prefix lengths are indexed by sequence.
         learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
         q:  (total_q, nheads,   hdim)   or (batch, seqlen_q, nheads,   hdim)
         k:  (total_k, nheads_k, hdim)   or (batch, seqlen_k, nheads_k, hdim)
