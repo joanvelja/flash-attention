@@ -3888,3 +3888,241 @@ def test_flash_attn_mla_runs_from_disk_cache(mla_1cta, monkeypatch, tmp_path):
     if is_fake_mode():
         return
     torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("loss_kind", ["lse_only", "out_and_lse"])
+@pytest.mark.parametrize("has_sink", [False, True])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("nheads,recompute_p", [(128, False), (64, True), (24, False), (24, True)])
+@pytest.mark.parametrize("varlen", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_sparse_bwd_lse_grad(
+    varlen, nheads, recompute_p, causal, has_sink, loss_kind
+):
+    """Sparse MLA backward must propagate incoming dlse gradients into dQ, dK, dV, dQv, and dSink."""
+    if not IS_SM100:
+        pytest.skip()
+    device = "cuda"
+    dtype = torch.bfloat16
+    torch.random.manual_seed(0)
+    nheads_kv, hdim, hdimv = 1, 64, 512
+    topk_len = 128
+    # Include seqlen_q > seqlen_k on dense causal + sink so fully masked prefix rows exercise
+    # chunked skip_main + _bwd_dsink_reduce with non-zero dlse.
+    seqlens_q = [256, 192] if varlen else ([300] if (causal and has_sink) else [256])
+    seqlens_k = [256, 192] if varlen else [256]
+    total_q, total_k = sum(seqlens_q), sum(seqlens_k)
+    softmax_scale = (hdim + hdimv) ** -0.5
+
+    q = torch.randn(total_q, nheads, hdim, device=device, dtype=dtype, requires_grad=True)
+    qv = torch.randn(total_q, nheads, hdimv, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(total_k, nheads_kv, hdim, device=device, dtype=dtype, requires_grad=True)
+    v = torch.randn(total_k, nheads_kv, hdimv, device=device, dtype=dtype, requires_grad=True)
+    sink = (
+        torch.randn(nheads, device=device, dtype=dtype, requires_grad=True)
+        if has_sink
+        else None
+    )
+    dout_w = torch.randn(total_q, nheads, hdimv, device=device, dtype=dtype)
+    dlse_w = torch.randn(total_q, nheads, device=device, dtype=torch.float32)
+
+    idx_parts = []
+    for sq, sk in zip(seqlens_q, seqlens_k):
+        base_idx = self_including_topk_indices(max(sq, sk), topk_len, device)[:sq]
+        base_idx = base_idx.masked_fill(base_idx >= sk, -1)
+        idx_parts.append(base_idx)
+    gather_kv_indices = torch.cat(idx_parts, dim=0).contiguous()
+
+    inputs = (q, k, v, qv) + ((sink,) if has_sink else ())
+
+    def run_kern(chunk=None):
+        if varlen:
+            cu_q = torch.tensor(
+                [0] + list(itertools.accumulate(seqlens_q)), dtype=torch.int32, device=device
+            )
+            cu_k = torch.tensor(
+                [0] + list(itertools.accumulate(seqlens_k)), dtype=torch.int32, device=device
+            )
+            out, lse = flash_attn_varlen_func(
+                q,
+                k,
+                v,
+                qv=qv,
+                cu_seqlens_q=cu_q,
+                cu_seqlens_k=cu_k,
+                max_seqlen_q=max(seqlens_q),
+                max_seqlen_k=max(seqlens_k),
+                gather_kv_indices=gather_kv_indices,
+                learnable_sink=sink,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                pack_gqa=True,
+                return_lse=True,
+                gather_bwd_recompute_p=recompute_p,
+                gather_bwd_token_chunk=chunk,
+            )
+            dout_arg = dout_w
+            dlse_arg = dlse_w
+        else:
+            out, lse = flash_attn_func(
+                q[None],
+                k[None],
+                v[None],
+                qv=qv[None],
+                gather_kv_indices=gather_kv_indices[None],
+                learnable_sink=sink,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                pack_gqa=True,
+                return_lse=True,
+                gather_bwd_recompute_p=recompute_p,
+                gather_bwd_token_chunk=chunk,
+            )
+            dout_arg = dout_w[None]
+            dlse_arg = dlse_w[None]
+        if loss_kind == "lse_only":
+            return torch.autograd.grad(lse, inputs, dlse_arg)
+        return torch.autograd.grad((out, lse), inputs, (dout_arg, dlse_arg))
+
+    grads = run_kern(chunk=None)
+    grads_chunk = run_kern(chunk=128)
+    if is_fake_mode():
+        return
+
+    assert torch.equal(grads_chunk[0], grads[0]) and torch.equal(grads_chunk[3], grads[3])
+    if has_sink:
+        torch.testing.assert_close(grads_chunk[4].float(), grads[4].float(), rtol=1e-3, atol=1e-3)
+
+    # Exact FP64 autograd reference per document
+    q64, k64, v64, qv64 = [x.detach().double().requires_grad_() for x in (q, k, v, qv)]
+    sink64 = sink.detach().double().requires_grad_() if has_sink else None
+    ref_inputs = (q64, k64, v64, qv64) + ((sink64,) if has_sink else ())
+    cu_q_bounds = [0] + list(itertools.accumulate(seqlens_q))
+    cu_k_bounds = [0] + list(itertools.accumulate(seqlens_k))
+    outs_64, lses_64 = [], []
+    for i, (sq, sk) in enumerate(zip(seqlens_q, seqlens_k)):
+        qs, qe = cu_q_bounds[i], cu_q_bounds[i + 1]
+        ks, ke = cu_k_bounds[i], cu_k_bounds[i + 1]
+        qd, qvd = q64[qs:qe], qv64[qs:qe]
+        kd, vd = k64[ks:ke, 0], v64[ks:ke, 0]
+        ix = gather_kv_indices[qs:qe].long()
+        valid = (ix >= 0) & (ix < sk)
+        if causal:
+            valid &= ix <= (torch.arange(sq, device=device) + (sk - sq))[:, None]
+        ixs = ix.clamp(0, sk - 1)
+        kg, vg = kd[ixs], vd[ixs]
+        s = (
+            torch.einsum("thd,twd->thw", qd, kg) + torch.einsum("thd,twd->thw", qvd, vg)
+        ) * softmax_scale
+        s = s.masked_fill(~valid[:, None, :], float("-inf"))
+        if has_sink:
+            sink_col = sink64.view(1, nheads, 1).expand(sq, nheads, 1)
+            s_all = torch.cat([sink_col, s], dim=-1)
+            lse_doc = torch.logsumexp(s_all, dim=-1)
+            p_doc = torch.softmax(s_all, dim=-1)[..., 1:]
+        else:
+            lse_doc = torch.logsumexp(s, dim=-1)
+            p_doc = torch.where(
+                valid[:, None, :].any(dim=-1, keepdim=True),
+                torch.softmax(s, dim=-1),
+                torch.zeros_like(s),
+            )
+        outs_64.append(torch.einsum("thw,twd->thd", p_doc, vg))
+        lses_64.append(lse_doc)
+
+    out_ref = torch.cat(outs_64, dim=0)
+    lse_ref = torch.cat(lses_64, dim=0)
+    valid_lse = torch.isfinite(lse_ref)
+    dlse_masked = torch.where(valid_lse, dlse_w.double(), torch.zeros_like(lse_ref))
+    if loss_kind == "lse_only":
+        ref_grads = torch.autograd.grad(lse_ref, ref_inputs, dlse_masked)
+    else:
+        ref_grads = torch.autograd.grad(
+            (out_ref, lse_ref), ref_inputs, (dout_w.double(), dlse_masked)
+        )
+
+    names = ("dq", "dk", "dv", "dqv") + (("dsink",) if has_sink else ())
+    for name, got, want in zip(names, grads, ref_grads):
+        rel = ((got.double() - want).norm() / want.norm().clamp_min(1e-12)).item()
+        assert rel < 2.5e-2, f"{name} rel-L2 {rel:.4e} too large"
+
+
+@pytest.mark.parametrize("recompute_p", [False, True])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("shared_kv", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_sparse_bwd_empty_kv_dlse(recompute_p, varlen, shared_kv):
+    """Physically empty K/V in sparse MLA (both saved-P and recompute-P) must propagate dlse
+    into dSink over logical Q rows and return zero dQ/dK/dV/dQv without asserting on p=None."""
+    if not IS_SM100:
+        pytest.skip()
+    device = "cuda"
+    dtype = torch.bfloat16
+    nheads, hdim, hdimv, topk_len = 64, 64, 512, 128
+    sink = torch.linspace(-1.0, 2.0, nheads, device=device, dtype=dtype, requires_grad=True)
+
+    if varlen:
+        # Allocate 7 physical rows with logical cu_seqlens_q=[0, 3, 5]; poison trailing rows [5, 7).
+        qv = torch.randn(7, nheads, hdimv, device=device, dtype=dtype, requires_grad=True)
+        v = torch.empty((0, 1, hdimv), device=device, dtype=dtype, requires_grad=True)
+        q = v if shared_kv else torch.randn(7, nheads, hdim, device=device, dtype=dtype, requires_grad=True)
+        k = v if shared_kv else torch.empty((0, 1, hdim), device=device, dtype=dtype, requires_grad=True)
+        gather_idx = torch.full((7, topk_len), -1, device=device, dtype=torch.int32)
+        cu_q = torch.tensor([0, 3, 5], device=device, dtype=torch.int32)
+        cu_k = torch.tensor([0, 0, 0], device=device, dtype=torch.int32)
+        out, lse = flash_attn_varlen_func(
+            q if not shared_kv else qv,
+            v if shared_kv else k,
+            v,
+            qv=None if shared_kv else qv,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=3,
+            max_seqlen_k=0,
+            gather_kv_indices=gather_idx,
+            learnable_sink=sink,
+            pack_gqa=True,
+            return_lse=True,
+            gather_bwd_recompute_p=recompute_p,
+        )
+        dlse = torch.randn_like(lse)
+        if not is_fake_mode():
+            dlse[5:] = float("nan")
+        leaves = (qv, v, sink) if shared_kv else (q, k, v, qv, sink)
+        grads = torch.autograd.grad((out, lse), leaves, (torch.randn_like(out), dlse))
+        if is_fake_mode():
+            return
+        for g in grads[:-1]:
+            assert (g[:5] == 0).all() if g.shape[0] > 0 else g.numel() == 0
+        torch.testing.assert_close(
+            grads[-1], dlse[:5].sum(dim=0).to(sink.dtype), rtol=0, atol=0
+        )
+    else:
+        qv = torch.randn(2, 5, nheads, hdimv, device=device, dtype=dtype, requires_grad=True)
+        v = torch.empty((2, 0, 1, hdimv), device=device, dtype=dtype, requires_grad=True)
+        q = v if shared_kv else torch.randn(2, 5, nheads, hdim, device=device, dtype=dtype, requires_grad=True)
+        k = v if shared_kv else torch.empty((2, 0, 1, hdim), device=device, dtype=dtype, requires_grad=True)
+        gather_idx = torch.full((2, 5, topk_len), -1, device=device, dtype=torch.int32)
+        out, lse = flash_attn_func(
+            q if not shared_kv else qv,
+            v if shared_kv else k,
+            v,
+            qv=None if shared_kv else qv,
+            gather_kv_indices=gather_idx,
+            learnable_sink=sink,
+            pack_gqa=True,
+            return_lse=True,
+            gather_bwd_recompute_p=recompute_p,
+        )
+        dlse = torch.randn_like(lse)
+        leaves = (qv, v, sink) if shared_kv else (q, k, v, qv, sink)
+        grads = torch.autograd.grad((out, lse), leaves, (torch.randn_like(out), dlse))
+        if is_fake_mode():
+            return
+        for g in grads[:-1]:
+            assert (g == 0).all() if g.numel() > 0 else True
+        torch.testing.assert_close(
+            grads[-1], dlse.sum(dim=(0, 1)).to(sink.dtype), rtol=0, atol=0
+        )
+
+
