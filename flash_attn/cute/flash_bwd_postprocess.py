@@ -11,14 +11,14 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 import cutlass.utils.blackwell_helpers as sm100_utils_basic
-from cutlass.cute.nvgpu import cpasync, warp, warpgroup
+from cutlass.cute.nvgpu import cpasync, warp
 from cutlass import Float32, const_expr
-from cutlass.utils import LayoutEnum
 
 from quack import copy_utils
 from quack import layout_utils
 from quack import sm90_utils
 
+from flash_attn.cute.compat import LayoutEnum, SmemAllocator
 from flash_attn.cute import utils
 from flash_attn.cute.bwd_accum_tile import AccumTileOrder, accum_tile_layout
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
@@ -114,7 +114,7 @@ class DSinkReduceKernel:
         mDSink: cute.Tensor,
     ):
         num_warps = self.num_threads // cute.arch.WARP_SIZE
-        sReduce = cutlass.utils.SmemAllocator().allocate_tensor(
+        sReduce = SmemAllocator().allocate_tensor(
             Float32, cute.make_layout(num_warps), byte_alignment=4
         )
         head_idx = cute.arch.block_idx()[0]
@@ -144,7 +144,6 @@ class FlashAttentionBackwardPostprocess:
         num_threads: int = 256,
         AtomLayoutMdQ: int = 1,
         dQ_swapAB: bool = False,
-        dQ_accum_lane_contiguous: bool = False,
         use_2cta_instrs: bool = False,
         cluster_size: int = 1,  # for varlen offsets
         hdim_multiple_of: int = 32,
@@ -175,11 +174,6 @@ class FlashAttentionBackwardPostprocess:
         self.num_threads = num_threads
         self.AtomLayoutMdQ = AtomLayoutMdQ
         self.dQ_swapAB = dQ_swapAB
-        self.dQ_accum_lane_contiguous = dQ_accum_lane_contiguous
-        if self.dQ_accum_lane_contiguous:
-            assert arch // 10 == 9 and head_dim == 512
-            assert tile_m == 64 and num_threads == 256
-            assert AtomLayoutMdQ == 1 and not dQ_swapAB
         self.use_2cta_instrs = use_2cta_instrs and arch // 10 in [10, 11] and head_dim != 64
         self.cluster_size = cluster_size
         if arch // 10 in [10, 11]:
@@ -233,8 +227,8 @@ class FlashAttentionBackwardPostprocess:
             tiled_mma = sm90_utils_basic.make_trivial_tiled_mma(
                 self.dtype,
                 self.dtype,
-                warpgroup.OperandMajorMode.K,  # These don't matter, we only care about the accum
-                warpgroup.OperandMajorMode.K,
+                cute.nvgpu.OperandMajorMode.K,  # These don't matter, we only care about the accum
+                cute.nvgpu.OperandMajorMode.K,
                 Float32,
                 atom_layout_mnk=(atom_layout_dQ if not self.dQ_swapAB else atom_layout_dQ[::-1])
                 + (1,),
@@ -265,7 +259,7 @@ class FlashAttentionBackwardPostprocess:
         universal_copy_bits = 128
         async_copy_elems_accum = universal_copy_bits // Float32.width
         atom_async_copy_accum = cute.make_copy_atom(
-            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+            cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
             Float32,
             num_bits_per_copy=universal_copy_bits,
         )
@@ -285,29 +279,14 @@ class FlashAttentionBackwardPostprocess:
         elif const_expr(self.arch // 10 == 9):
             num_threads_per_warp_group = 128
             num_wg_mma = self.num_threads // 128
-            if const_expr(self.dQ_accum_lane_contiguous):
-                assert self.tile_hdim == 512 and not self.dQ_swapAB
-                self.s2r_tiled_copy_dQaccum = cute.make_tiled_copy_tv(
-                    cute.make_copy_atom(
-                        cute.nvgpu.CopyUniversalOp(), Float32, num_bits_per_copy=32
-                    ),
-                    cute.make_layout((self.num_threads, 1)),
-                    cute.make_layout((1, 128 // Float32.width)),
-                )
-                self.sdQaccum_layout = cute.make_layout(
-                    (self.num_threads, self.tile_m * self.tile_hdim // self.num_threads)
-                )
-            else:
-                self.s2r_tiled_copy_dQaccum = cute.make_tiled_copy_tv(
-                    cute.make_copy_atom(
-                        cute.nvgpu.CopyUniversalOp(), Float32, num_bits_per_copy=128
-                    ),
-                    cute.make_layout((num_threads_per_warp_group, num_wg_mma)),
-                    cute.make_layout(128 // Float32.width),
-                )
-                self.sdQaccum_layout = cute.make_layout(
-                    (self.tile_m * self.tile_hdim // num_wg_mma, num_wg_mma)
-                )
+            self.s2r_tiled_copy_dQaccum = cute.make_tiled_copy_tv(
+                cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Float32, num_bits_per_copy=128),
+                cute.make_layout((num_threads_per_warp_group, num_wg_mma)),  # thr_layout
+                cute.make_layout(128 // Float32.width),  # val_layout
+            )
+            self.sdQaccum_layout = cute.make_layout(
+                (self.tile_m * self.tile_hdim // num_wg_mma, num_wg_mma)
+            )
         else:
             self.dQ_reduce_ncol = 32
             assert self.num_threads == 128  # TODO: currently hard-coded
@@ -529,7 +508,7 @@ class FlashAttentionBackwardPostprocess:
         # ///////////////////////////////////////////////////////////////////////////////
         # Get shared memory buffer
         # ///////////////////////////////////////////////////////////////////////////////
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         sdQaccum = smem.allocate_tensor(cutlass.Float32, sdQaccum_layout, byte_alignment=1024)
         sdQaccum_flat = cute.make_tensor(sdQaccum.iterator, cute.make_layout(cute.size(sdQaccum)))
         if const_expr(self.arch // 10 in [8, 9, 12]):
