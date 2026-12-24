@@ -80,6 +80,84 @@ def block_sum(val: Float32, sScratch: cute.Tensor, num_threads: cutlass.Constexp
     return total
 
 
+@cute.jit
+def reduce_padded_sink(
+    sink_tensors,
+    mCuSeqlensQ,
+    mSeqUsedQ,
+    sink_head_idx,
+    tidx,
+    scratch,
+    tile_m: cutlass.Constexpr[int],
+    num_threads: cutlass.Constexpr[int],
+):
+    mdPsum, mLSE, mLearnableSink, mdSink = sink_tensors
+    sink_sum = Float32(0.0)
+    num_batch = mLSE.shape[0] if const_expr(mCuSeqlensQ is None) else mCuSeqlensQ.shape[0] - 1
+    sink_val = Float32(mLearnableSink[sink_head_idx])
+    sink_batch = 0
+    while sink_batch < num_batch:
+        sink_seqlen = SeqlenInfoQK.create(
+            sink_batch,
+            mLSE.shape[-1],
+            0,
+            mCuSeqlensQ=mCuSeqlensQ,
+            mSeqUsedQ=mSeqUsedQ,
+            tile_m=tile_m,
+        )
+        sink_row = tidx
+        while sink_row < sink_seqlen.seqlen_q:
+            if const_expr(mCuSeqlensQ is None):
+                dpsum_val = mdPsum[sink_batch, sink_head_idx, sink_row]
+                lse_val = mLSE[sink_batch, sink_head_idx, sink_row]
+            else:
+                dpsum_val = mdPsum[sink_head_idx, sink_seqlen.padded_offset_q + sink_row]
+                lse_val = mLSE[sink_head_idx, sink_seqlen.offset_q + sink_row]
+            sink_sum += dsink_row_term(sink_val, Float32(lse_val), Float32(dpsum_val))
+            sink_row += num_threads
+        sink_batch += 1
+
+    sink_sum = block_sum(sink_sum, scratch, num_threads)
+    if tidx == 0:
+        mdSink[sink_head_idx] = sink_sum.to(mdSink.element_type)
+
+
+class PaddedDSinkReduceKernel:
+    """One CTA per head for split dQ, using the same padded rows as preprocess."""
+
+    num_threads = 256
+
+    def __init__(self, tile_m):
+        self.tile_m = tile_m
+
+    @cute.jit
+    def __call__(self, dpsum, lse, sink, dsink, cu, used, stream: cuda.CUstream = None):
+        self.kernel(LearnableSinkBwdTensors(dpsum, lse, sink, dsink), cu, used).launch(
+            grid=[sink.shape[0], 1, 1], block=[self.num_threads, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        tensors: LearnableSinkBwdTensors,
+        cu: Optional[cute.Tensor],
+        used: Optional[cute.Tensor],
+    ):
+        scratch = SmemAllocator().allocate_tensor(
+            Float32, cute.make_layout(self.num_threads // cute.arch.WARP_SIZE), byte_alignment=4
+        )
+        reduce_padded_sink(
+            tensors,
+            cu,
+            used,
+            cute.arch.block_idx()[0],
+            cute.arch.thread_idx()[0],
+            scratch,
+            self.tile_m,
+            self.num_threads,
+        )
+
+
 class DSinkReduceKernel:
     """Standalone dsink reduction for backward passes without a dQ postprocess kernel.
 
@@ -551,38 +629,16 @@ class FlashAttentionBackwardPostprocess:
                 else block_x < mdSink.shape[0] and block_y == 0 and block_z == 0
             )
             if reduce_sink:
-                sink_sum = Float32(0.0)
-                num_batch = (
-                    mdQ.shape[0] if const_expr(mCuSeqlensQ is None) else mCuSeqlensQ.shape[0] - 1
+                reduce_padded_sink(
+                    sink_tensors,
+                    mCuSeqlensQ,
+                    mSeqUsedQ,
+                    sink_head_idx,
+                    tidx,
+                    sdQaccum_flat,
+                    self.tile_m * self.cluster_size,
+                    self.num_threads,
                 )
-                sink_val = Float32(mLearnableSink[sink_head_idx])
-                sink_batch = 0
-                while sink_batch < num_batch:
-                    sink_seqlen = SeqlenInfoQK.create(
-                        sink_batch,
-                        mdQ.shape[1],
-                        0,
-                        mCuSeqlensQ=mCuSeqlensQ,
-                        mSeqUsedQ=mSeqUsedQ,
-                        tile_m=self.tile_m * self.cluster_size,
-                    )
-                    sink_row = tidx
-                    while sink_row < sink_seqlen.seqlen_q:
-                        if const_expr(mCuSeqlensQ is None):
-                            dpsum_val = mdPsum[sink_batch, sink_head_idx, sink_row]
-                            lse_val = mLSE[sink_batch, sink_head_idx, sink_row]
-                        else:
-                            dpsum_val = mdPsum[
-                                sink_head_idx, sink_seqlen.padded_offset_q + sink_row
-                            ]
-                            lse_val = mLSE[sink_head_idx, sink_seqlen.offset_q + sink_row]
-                        sink_sum += dsink_row_term(sink_val, Float32(lse_val), Float32(dpsum_val))
-                        sink_row += self.num_threads
-                    sink_batch += 1
-
-                sink_sum = block_sum(sink_sum, sdQaccum_flat, self.num_threads)
-                if tidx == 0:
-                    mdSink[sink_head_idx] = sink_sum.to(mdSink.element_type)
 
         if work_tile.is_valid_tile:
             # ///////////////////////////////////////////////////////////////////////////////

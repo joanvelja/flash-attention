@@ -7,7 +7,7 @@ import math
 import operator
 import warnings
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Callable, Literal, NamedTuple, Optional, Tuple
 
 import torch
@@ -72,13 +72,14 @@ from flash_attn.cute.flash_fwd_hd512_sm120 import (
 )
 from flash_attn.cute.flash_bwd_preprocess import FlashAttentionBackwardPreprocess, PackGQA
 from flash_attn.cute.flash_bwd import FlashAttentionBackwardSm80
-from flash_attn.cute.flash_bwd_sm90 import FlashAttentionBackwardSm90
+from flash_attn.cute.flash_bwd_sm90 import FlashAttentionBackwardSm90, FlashAttentionBackwardSm90Split
 from flash_attn.cute.flash_bwd_sm100 import FlashAttentionBackwardSm100
 from flash_attn.cute.flash_bwd_sm120 import FlashAttentionBackwardSm120
 from flash_attn.cute.flash_bwd_postprocess import (
     FlashAttentionBackwardPostprocess,
     LearnableSinkBwdTensors,
     DSinkReduceKernel,
+    PaddedDSinkReduceKernel,
 )
 from flash_attn.cute.flash_fwd_combine import FlashAttentionForwardCombine
 from flash_attn.cute.flash_fwd_mla_sm100 import FlashAttentionMLAForwardSm100
@@ -861,8 +862,8 @@ def _flash_attn_fwd(
     if arch // 10 not in [8, 12]:
         _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
         if arch // 10 == 9 and head_dim == head_dim_v == 512:
-            if requires_grad or any(t.requires_grad for t in aux_tensors or ()):
-                raise ValueError("head_dim=512 backward is not yet supported on SM90")
+            if requires_grad and block_sparse_tensors is not None:
+                raise ValueError("SM90 head_dim=512 split backward does not support block sparsity")
             if softmax_scale is not None and not softmax_scale > 0:
                 raise ValueError("SM90 head_dim=512 requires softmax_scale > 0")
         if qv is None and head_dim_v == 512 and head_dim != head_dim_v:
@@ -2499,11 +2500,34 @@ def _flash_attn_bwd(
         assert arch // 10 in [9, 10, 11], "Learnable sink backward is supported on SM90 and SM100/SM110"
         assert lse is not None, "learnable_sink backward requires LSE"
     if q.numel() == 0 or k.numel() == 0:
-        dq = torch.zeros_like(q) if dq is None else dq.zero_()
-        dk = torch.zeros_like(k) if dk is None else dk.zero_()
-        dv = torch.zeros_like(v) if dv is None else dv.zero_()
+        # Match the normal path even when a whole operand is empty. Caller-owned
+        # padding is outside the store domain and must not contribute to dSink.
+        def valid_rows(x, cu, used):
+            if x.numel() == 0 or (cu is None and used is None):
+                return None
+            rows = torch.arange(x.shape[-3], device=x.device, dtype=torch.int32)
+            if cu is None:
+                return rows < used[:, None]
+            valid = rows < cu[-1]
+            if used is not None and len(used):
+                batch = torch.searchsorted(cu[1:], rows, right=True).clamp_max(len(used) - 1)
+                valid = valid & (rows - cu[batch] < used[batch])
+            return valid
+
+        def zero_grad(x, grad, valid):
+            if grad is None:
+                return torch.zeros_like(x)
+            return grad.zero_() if valid is None else grad.masked_fill_(valid[..., None, None], 0)
+
+        q_valid = valid_rows(q, cu_seqlens_q, seqused_q)
+        k_valid = valid_rows(k, cu_seqlens_k, seqused_k)
+        dq = zero_grad(q, dq, q_valid)
+        dk = zero_grad(k, dk, k_valid)
+        dv = zero_grad(v, dv, k_valid)
         if learnable_sink is None:
             return dq, dk, dv
+        if dlse is not None and q_valid is not None:
+            dlse = dlse.masked_fill(~q_valid.unsqueeze(-2), 0)
         dsink = (
             dlse.sum(dim=(0, 2) if dlse.ndim == 3 else 1).to(learnable_sink.dtype)
             if dlse is not None
@@ -2514,8 +2538,9 @@ def _flash_attn_bwd(
     num_head_kv = k.shape[-2]
     head_dim_v = v.shape[-1]
 
-    if arch // 10 == 9 and head_dim == head_dim_v == 512:
-        raise ValueError("head_dim=512 backward is not yet supported on SM90")
+    split_sm90 = arch // 10 == 9 and head_dim == head_dim_v == 512
+    if split_sm90 and softmax_scale is not None and not softmax_scale > 0:
+        raise ValueError("SM90 head_dim=512 requires softmax_scale > 0")
     window_size = [window_size_left, window_size_right]
     causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
         causal, window_size_left, window_size_right, mask_mod
@@ -2619,6 +2644,11 @@ def _flash_attn_bwd(
     ]
 
     use_block_sparsity = block_sparse_tensors is not None
+    bwd_prefix_idx = (
+        _prefix_len_aux_index(mask_mod, aux_tensors, batch_size, q.device)
+        if arch // 10 == 9 and mask_mod is not None and not use_block_sparsity
+        else None
+    )
     seqlen_q_rounded = (seqlen_q + tile_m - 1) // tile_m * tile_m
     seqlen_k_rounded = (seqlen_k + tile_n - 1) // tile_n * tile_n
     num_n_blocks = seqlen_k_rounded // tile_n
@@ -2727,7 +2757,7 @@ def _flash_attn_bwd(
 
     # Per-head scratch (dq_accum, dpsum, lse_log2, dQ_semaphore): a pack stores it per scratch
     # head (num_head / pack_factor) with pack_factor rows per token (NOTE [bwd pack_gqa]).
-    # dq_accum is the fp32 dQ accumulator of every architecture and head dim: 4 bytes per Q row
+    # Except for SM90 split backward (direct dQ store), dq_accum holds FP32 dQ: 4 bytes per Q row
     # (rounded up to tile_m, plus one tile of slack per sequence when packed) per head per padded
     # head-dim element, 2 GiB for 32k tokens of 64 heads at hdim 256; the postprocess converts
     # it to dq.
@@ -2745,7 +2775,7 @@ def _flash_attn_bwd(
             // tile_m * tile_m
         )
         scratch_shape = (scratch_heads, total_q_rows_rounded_padded)
-    dq_accum = torch.empty(
+    dq_accum = None if split_sm90 else torch.empty(
         *scratch_shape[:-1], scratch_shape[-1] * head_dim_rounded,
         dtype=torch.float32, device=device,
     )
@@ -2797,7 +2827,7 @@ def _flash_attn_bwd(
 
     dtype = torch2cute_dtype_map[q.dtype]
 
-    if deterministic:
+    if deterministic and not split_sm90:
         # one slot per (scratch head, m block of scratch rows)
         dQ_semaphore = torch.zeros(
             batch_size, scratch_heads, seqlen_q_rows_rounded // tile_m, cluster_size,
@@ -2820,7 +2850,7 @@ def _flash_attn_bwd(
     cu_total_m_blocks_q = None
     cu_total_m_blocks_k = None
     if batch_size > BIN_BATCH_SEARCH_THRESH:
-        if cu_seqlens_q is not None:
+        if cu_seqlens_q is not None or (split_sm90 and seqused_q is not None):
             cu_total_m_blocks_q, _ = _compute_tile_cumsum(
                 cu_seqlens=cu_seqlens_q,
                 seqused=seqused_q,
@@ -2910,6 +2940,7 @@ def _flash_attn_bwd(
         score_mod_hash,
         score_mod_bwd_hash,
         mask_mod_hash,
+        bwd_prefix_idx,
         num_aux_tensors,
         aux_tensor_metadata,
         aux_scalar_metadata,
@@ -2927,18 +2958,24 @@ def _flash_attn_bwd(
         single_q_block,
         single_k_block,
         cu_total_m_blocks_k is not None,
+        split_sm90 and cu_total_m_blocks_q is not None,
     )
 
     # Bound ragged TMA loads with per-CTA descriptors: K/V and Q/dO on SM90 and SM100.
     # Each participating load atom needs one 128-byte slot per physical CTA.
     ragged_q = cu_seqlens_q is not None or seqused_q is not None
     ragged_kv = cu_seqlens_k is not None or seqused_k is not None
+    dq_tensormap_workspace = None
     bwd_tensormap_workspace = None
     if arch // 10 == 9 and (ragged_q or ragged_kv):
         n_desc = 2 * (int(ragged_q) + int(ragged_kv))
         # Grid bound for the SM90 single-tile schedulers (including padding CTAs).
         n_ctas = (total_k // tile_n + batch_size) * num_head
         bwd_tensormap_workspace = torch.empty((n_ctas, n_desc, 16), dtype=torch.int64, device=device)
+        if split_sm90:
+            # The launches can overlap under PDL. The M and N grids need disjoint slots.
+            q_ctas = (total_q // tile_m + batch_size) * num_head
+            dq_tensormap_workspace = torch.empty((q_ctas, n_desc, 16), dtype=torch.int64, device=device)
     elif arch // 10 in [10, 11] and (ragged_q or ragged_kv):
         # The schedulers pad every batch by up to one (cluster) tile: grid_x = (rows + batch *
         # (c * tile_n - 1)) // tile_n <= rows // tile_n + 2 * batch for c <= 2; the 2-CTA kernels
@@ -2950,6 +2987,7 @@ def _flash_attn_bwd(
         n_desc = (3 if ragged_kv else 0) + (4 if ragged_q else 0)
         bwd_tensormap_workspace = torch.empty((n_ctas, n_desc, 16), dtype=torch.int64, device=device)
     compile_key = compile_key + (bwd_tensormap_workspace is not None,)
+    dq_main = dq if split_sm90 else dq_accum
     compiled_bwd = _flash_attn_bwd.compile_cache.get(compile_key)
     if compiled_bwd is None:
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -2961,8 +2999,8 @@ def _flash_attn_bwd(
         q_tensor, k_tensor, v_tensor, do_tensor, dk_tensor, dv_tensor = [
             to_cute_tensor(t) for t in (q, k, v, dout, dk, dv)
         ]
-        lse_log2_tensor, dpsum_tensor, dq_accum_tensor = [
-            to_cute_tensor(t) for t in (lse_log2, dpsum, dq_accum)
+        lse_log2_tensor, dpsum_tensor, dq_main_tensor = [
+            to_cute_tensor(t) for t in (lse_log2, dpsum, dq_main)
         ]
         if dKV_postprocess:
             dk_accum_tensor, dv_accum_tensor = [
@@ -3003,7 +3041,7 @@ def _flash_attn_bwd(
                 score_mod_bwd=score_mod_bwd,
             )
         elif arch // 10 == 9:
-            fa_bwd_obj = FlashAttentionBackwardSm90(
+            sm90_kernel = partial(FlashAttentionBackwardSm90,
                 dtype,
                 head_dim,
                 head_dim_v,
@@ -3031,8 +3069,15 @@ def _flash_attn_bwd(
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 dQ_single_wg=config.dQ_single_wg,
+                prefix_idx=bwd_prefix_idx,
                 spt=config.spt,
                 registers=config.registers,
+            )
+            fa_bwd_obj = (
+                FlashAttentionBackwardSm90Split(
+                    sm90_kernel(split_mode="dq"), sm90_kernel(split_mode="dkv")
+                )
+                if split_sm90 else sm90_kernel()
             )
         else:
             fa_bwd_obj = FlashAttentionBackwardSm100(
@@ -3074,7 +3119,7 @@ def _flash_attn_bwd(
             do_tensor,
             lse_log2_tensor,
             dpsum_tensor,
-            dq_accum_tensor,
+            dq_main_tensor,
             dk_tensor if not dKV_postprocess else dk_accum_tensor,
             dv_tensor if not dKV_postprocess else dv_accum_tensor,
             softmax_scale,
@@ -3089,8 +3134,16 @@ def _flash_attn_bwd(
             dV_semaphore_tensor,
             AuxData(cute_aux_tensors, aux_scalars),
             sparse_tensors_compile,
-            cu_total_m_blocks_k_tensor,
         ]
+        if split_sm90:
+            compile_args.extend([
+                to_cute_tensor(cu_total_m_blocks_q, assumed_align=4) if cu_total_m_blocks_q is not None else None,
+                cu_total_m_blocks_k_tensor,
+                to_cute_tensor(dq_tensormap_workspace, assumed_align=128, leading_dim=2)
+                if dq_tensormap_workspace is not None else None,
+            ])
+        else:
+            compile_args.append(cu_total_m_blocks_k_tensor)
         if arch // 10 in [9, 10, 11]:
             compile_args.append(
                 to_cute_tensor(bwd_tensormap_workspace, assumed_align=128, leading_dim=2)
@@ -3110,7 +3163,7 @@ def _flash_attn_bwd(
             dout,
             lse_log2,
             dpsum,
-            dq_accum,
+            dq_main,
             dk if not dKV_postprocess else dk_accum,
             dv if not dKV_postprocess else dv_accum,
             softmax_scale,
@@ -3136,8 +3189,11 @@ def _flash_attn_bwd(
             )
             if normalized_block_sparse_tensors is not None
             else None,
-            cu_total_m_blocks_k,
         ]
+        if split_sm90:
+            call_args.extend([cu_total_m_blocks_q, cu_total_m_blocks_k, dq_tensormap_workspace])
+        else:
+            call_args.append(cu_total_m_blocks_k)
         if arch // 10 in [9, 10, 11]:
             call_args.append(bwd_tensormap_workspace)
         compiled_bwd(*call_args)
@@ -3150,23 +3206,27 @@ def _flash_attn_bwd(
         num_threads_post_dQ = 128
         num_threads_post_dKV = 128
 
-    _bwd_postprocess_convert(
-        dq_accum, dq, softmax_scale,
-        cu_seqlens_q, seqused_q,
-        arch, dtype, head_dim, tile_m, num_threads_post_dQ,
-        config.AtomLayoutMdQ, config.dQ_swapAB,
-        use_2cta_instrs=config.use_2cta_instrs, cluster_size=1,
-        accum_order=dQaccum_order,
-        cu_total_m_blocks=cu_total_m_blocks_q,
-        sink_tensors=(
-            LearnableSinkBwdTensors(dpsum, lse, learnable_sink, dsink)
-            if learnable_sink is not None
-            else None
-        ),
-        fake_mode=fake_mode,
-        hdim_multiple_of=hdim_multiple_of,
-        pack_factor=bwd_pack_factor,
-    )
+    if split_sm90:
+        if learnable_sink is not None:
+            _bwd_dsink_padded(dpsum, lse, learnable_sink, dsink, cu_seqlens_q, seqused_q, tile_m)
+    else:
+        _bwd_postprocess_convert(
+            dq_accum, dq, softmax_scale,
+            cu_seqlens_q, seqused_q,
+            arch, dtype, head_dim, tile_m, num_threads_post_dQ,
+            config.AtomLayoutMdQ, config.dQ_swapAB,
+            use_2cta_instrs=config.use_2cta_instrs, cluster_size=1,
+            accum_order=dQaccum_order,
+            cu_total_m_blocks=cu_total_m_blocks_q,
+            sink_tensors=(
+                LearnableSinkBwdTensors(dpsum, lse, learnable_sink, dsink)
+                if learnable_sink is not None
+                else None
+            ),
+            fake_mode=fake_mode,
+            hdim_multiple_of=hdim_multiple_of,
+            pack_factor=bwd_pack_factor,
+        )
 
     if dKV_postprocess:
         # Postprocess: convert dk_accum from float32 to dk in bf16/fp16
@@ -3198,6 +3258,25 @@ def _flash_attn_bwd(
 
 
 _flash_attn_bwd.compile_cache = get_jit_cache("bwd")
+
+
+def _bwd_dsink_padded(dpsum, lse, sink, dsink, cu, used, tile_m):
+    """SM90 split dQ has no postprocess CTA to perform the sink reduction."""
+    key = (sink.dtype, cu is not None, used is not None, tile_m)
+    cache = _bwd_dsink_padded.compile_cache
+    if key not in cache:
+        args = [to_cute_tensor(t, assumed_align=4) if t is not None else None
+                for t in (dpsum, lse, sink, dsink, cu, used)]
+        cache[key] = cute.compile(
+            PaddedDSinkReduceKernel(tile_m), *args,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi",
+        )
+    if not is_fake_mode():
+        cache[key](dpsum, lse, sink, dsink, cu, used)
+
+
+_bwd_dsink_padded.compile_cache = get_jit_cache("bwd_dsink_padded")
 
 
 def _bwd_dsink_reduce(
