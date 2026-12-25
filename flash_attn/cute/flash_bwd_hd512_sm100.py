@@ -1,21 +1,21 @@
 """SM100 hd512 split backward, 128 stationary rows per two-CTA cluster.
 
 dQ keeps Q and dO, streaming K and V. dKV keeps K and V, streaming Q and
-dO across all query heads of one KV head. Both use a 384-thread warp-specialized
-4-stage (4 x 16 KiB) TMA->UMMA operand ring inside the 64 KiB streamed slot:
-warps 0..7 compute P/dS and drain outputs (232 regs), warp 8 loads TMA panels,
-warp 9 on rank 0 issues paired cta_group::2 UMMAs, and warps 10..11 donate
-registers (40 regs across control warpgroup 8..11; 2 * 232 + 40 = 504).
+dO across all query heads of one KV head. Both use 384 threads: warps 0..7
+compute P/dS and drain outputs (232 regs), warp 8 loads TMA panels into a ring
+of ten slots (8 KiB at 128 rows, 4 KiB at 64), warp 9 on rank 0 issues paired
+cta_group::2 UMMAs, and warps 10..11 donate registers (40 regs across 8..11).
 Recomputing S and dP costs 14D per attended pair and gives every output a single
 writer, even for GQA, with zero global dQaccum buffer or atomic reductions.
 
-All MMAs use Layout B. Each CTA supplies 64 rows of A and N/2 columns of B,
-then owns all N columns of 64 rows of C. Each logical gradient takes two
-N256 feature stripes (two K-halves of N/2 streamed rows each). In dQ, S(t+1)
-alternates across two TMEM score banks so S(t+1) overlaps dS(t). In dKV, each
-consumer warpgroup parks and restores its own exact N/4 physical TMEM columns
-of dK's high stripe: S -> restore low -> write P -> launch dV overlaps dP LDT,
-restore high, and dS pointwise before dK runs.
+All MMAs use Layout B. Each CTA supplies 64 rows of A and N/2 columns of B
+and owns N/2 TMEM columns of C. N is 128 for gradients and 128 or 64 for
+scores. After S(0), dP(0), the MMA warp runs one step ahead:
+    dQ:  S(t+1) dP(t+1) dQ(t)          two TMEM banks each for S and dP
+    dKV: dV(t) S(t+1) dK(t) dP(t+1)    S borrows stripe 3 of dV, dP stripe 3 of dK
+A gradient product starts with the lent stripe; the threads park its columns in
+registers while the other three stripes run. P and dS alternate in one panel.
+Wait for the whole gradient before reusing the panel.
 """
 
 from dataclasses import replace
@@ -42,7 +42,9 @@ from flash_attn.cute.utils import AuxData
 
 
 class FlashAttentionBackwardHd512Sm100:
-    RING_STAGES = 4
+    RING_SLOTS = 10
+    PARTS = 8  # slots that one product loads
+    STRIPES = 4  # of 128 features per gradient; the last one lends its TMEM columns
     LOAD_WARP = 8
     MMA_WARP = 9
     CONSUMER_REGS = 232
@@ -59,10 +61,10 @@ class FlashAttentionBackwardHd512Sm100:
         self.prefix_idx = prefix_idx
         self.mask_vec = getattr(mask_mod, "__vec_size__", 1)
         self.score_vec = getattr(score_mod, "__vec_size__", 1)
-        self.h_panel = 512 // self.RING_STAGES  # 128 feature columns per score panel
+        self.h_panel = 512 // self.PARTS  # 64 feature columns per score panel
         self.k_panel = self.n // 2  # 64 (or 32) streamed rows per grad panel
         self.score_shape = (128, self.n, self.h_panel)
-        self.grad_shape = (128, 256, self.k_panel)
+        self.grad_shape = (128, 512 // self.STRIPES, self.k_panel)
         self.group = tcgen05.CtaGroup.TWO
 
     @cute.jit
@@ -104,16 +106,16 @@ class FlashAttentionBackwardHd512Sm100:
         grad = bw.make_trivial_tiled_mma(
             self.dtype, self.dtype, major.K, major.MN, Float32, self.group, self.grad_shape[:2]
         )
-        a_staged = bw.make_smem_layout_a(score, self.score_shape, self.dtype, self.RING_STAGES)
-        b_staged = bw.make_smem_layout_b(score, self.score_shape, self.dtype, self.RING_STAGES)
-        bt_staged = bw.make_smem_layout_b(grad, self.grad_shape, self.dtype, self.RING_STAGES)
+        a_staged = bw.make_smem_layout_a(score, self.score_shape, self.dtype, self.PARTS)
+        b_staged = bw.make_smem_layout_b(score, self.score_shape, self.dtype, self.RING_SLOTS)
+        bt_staged = bw.make_smem_layout_b(grad, self.grad_shape, self.dtype, self.RING_SLOTS)
         p_staged = bw.make_smem_layout_a(grad, self.grad_shape, self.dtype, 2)
         a_stage1 = cute.select(a_staged, mode=[0, 1, 2])
         b_stage1 = cute.select(b_staged, mode=[0, 1, 2])
         bt_stage1 = cute.select(bt_staged, mode=[0, 1, 2])
         p_stage1 = cute.select(p_staged, mode=[0, 1, 2])
-        assert cute.cosize(b_stage1) == cute.cosize(bt_stage1) == (self.n * 256) // self.RING_STAGES
-        assert cute.cosize(b_staged) == cute.cosize(bt_staged) == self.n * 256
+        assert cute.cosize(b_stage1) == cute.cosize(bt_stage1) == self.n * 32
+        assert cute.cosize(b_staged) == cute.cosize(bt_staged) == self.RING_SLOTS * self.n * 32
         assert cute.cosize(a_staged) == 64 * 512
         assert cute.cosize(p_staged) == 64 * self.n
         assert cute.cosize(p_stage1) == 64 * self.k_panel
@@ -126,7 +128,7 @@ class FlashAttentionBackwardHd512Sm100:
             outputs = (dQ,) if const_expr(dq) else (dK, dV)
             trans = [1, 0, 2, 3] if const_expr(cute.rank(X) == 4) else [1, 0, 2]
             # Gradient GEMMs reduce over *all* streamed rows. Each CTA reloads
-            # its half of each N256 feature stripe through a transposed view.
+            # its 64 features of each 128-wide stripe through a transposed view.
             Xt = layout_utils.select(X, mode=trans)
             sources = (A, B, X, Y, Xt)
             if const_expr(not dq):
@@ -193,30 +195,32 @@ class FlashAttentionBackwardHd512Sm100:
 
     def _storage_cls(self, dq: bool):
         data = cute.struct.Align[cute.struct.MemRange[self.dtype, 64 * 512], 1024]
-        slot = cute.struct.Align[cute.struct.MemRange[self.dtype, self.n * 256], 1024]
-        prob = cute.struct.Align[cute.struct.MemRange[self.dtype, self.n * 64], 1024]
+        ring = cute.struct.Align[
+            cute.struct.MemRange[self.dtype, self.RING_SLOTS * self.n * 32], 1024
+        ]
+        grad_a = cute.struct.Align[cute.struct.MemRange[self.dtype, self.n * 64], 1024]
         stats_size = 0 if dq else 2 * self.n
-        p_size = 0 if dq else self.n * 64
-        ring_mbars = 2 * self.RING_STAGES
+        ring_mbars = 2 * self.RING_SLOTS
 
         @cute.struct
         class Storage:
             ring_mbar: cute.struct.MemRange[Int64, ring_mbars]
-            owner_mbar: Int64
+            owner_mbar: cute.struct.MemRange[Int64, 2]
             s_mbar: cute.struct.MemRange[Int64, 2]
-            dp_mbar: Int64
-            g_mbar: Int64
-            ds_mbar: cute.struct.MemRange[Int64, 2]
-            p_mbar: cute.struct.MemRange[Int64, 2]
+            dp_mbar: cute.struct.MemRange[Int64, 2]
+            # MMA warp -> consumers: lent stripe of a gradient done, whole product done
+            lent_mbar: Int64
+            grad_mbar: Int64
+            # consumers -> MMA warp: P or dS is in the panel, lent columns are parked
+            panel_mbar: cute.struct.MemRange[Int64, 2]
             park_mbar: cute.struct.MemRange[Int64, 2]
             free: Int64
             addr: Int32
-            stats: cute.struct.MemRange[Float32, stats_size]
+            stats: cute.struct.Align[cute.struct.MemRange[Float32, stats_size], 16]
             a: data
             b: data
-            x: slot
-            ds: prob
-            p: cute.struct.MemRange[self.dtype, p_size]
+            x: ring
+            panel: grad_a
 
         return Storage
 
@@ -361,9 +365,9 @@ class FlashAttentionBackwardHd512Sm100:
                 cute.local_tile(matrix, (self.n, self.h_panel), (block, slot))
             )
         else:
-            j, h = const_expr(slot // 2), const_expr(slot % 2)
+            j, h = const_expr(self.STRIPES - 1 - slot // 2), const_expr(slot % 2)
             tile = thr_mma.partition_B(
-                cute.local_tile(matrix, (256, self.k_panel), (j, block * 2 + h))
+                cute.local_tile(matrix, (self.grad_shape[1], self.k_panel), (j, block * 2 + h))
             )
         copy, _, _ = copy_utils.tma_get_copy_fn(
             atom,
@@ -394,7 +398,7 @@ class FlashAttentionBackwardHd512Sm100:
         pipeline_ring,
         ring_state,
     ):
-        for s in cutlass.range_constexpr(self.RING_STAGES):
+        for s in cutlass.range_constexpr(self.PARTS):
             pipeline_ring.producer_acquire(ring_state)
             bar = pipeline_ring.producer_get_barrier(ring_state)
             self._load_panel(
@@ -402,7 +406,7 @@ class FlashAttentionBackwardHd512Sm100:
                 atom,
                 src,
                 desc,
-                dst_staged[None, None, None, s],
+                dst_staged[None, None, None, ring_state.index],
                 thr_mma,
                 head,
                 batch,
@@ -429,13 +433,13 @@ class FlashAttentionBackwardHd512Sm100:
 
     @cute.jit
     def _mma_score(self, score, acc, a_staged, sx_staged, result_mbar, pipeline_ring, ring_state):
-        for s in cutlass.range_constexpr(self.RING_STAGES):
+        for s in cutlass.range_constexpr(self.PARTS):
             pipeline_ring.consumer_wait(ring_state)
             self._issue(
                 score,
                 acc,
                 a_staged[None, None, None, s],
-                sx_staged[None, None, None, s],
+                sx_staged[None, None, None, ring_state.index],
                 s == 0,
             )
             pipeline_ring.consumer_release(ring_state)
@@ -448,30 +452,32 @@ class FlashAttentionBackwardHd512Sm100:
     def _mma_grad(
         self,
         grad,
-        acc,
-        w_staged,
+        ptr,
+        panel,
         bt_staged,
         first_step,
-        result_mbar,
+        lent_mbar,
+        grad_mbar,
         pipeline_ring,
         ring_state,
     ):
-        for s in cutlass.range_constexpr(self.RING_STAGES):
-            j, h = const_expr(s // 2), const_expr(s % 2)
-            zero = first_step if const_expr(h == 0) else False
+        for s in cutlass.range_constexpr(self.PARTS):
+            j, h = const_expr(self.STRIPES - 1 - s // 2), const_expr(s % 2)
             pipeline_ring.consumer_wait(ring_state)
             self._issue(
                 grad,
-                acc[j],
-                w_staged[None, None, None, h],
-                bt_staged[None, None, None, s],
-                zero,
+                self._bank(ptr + j * 64, 64),
+                panel[None, None, None, h],
+                bt_staged[None, None, None, ring_state.index],
+                first_step if const_expr(h == 0) else False,
             )
             pipeline_ring.consumer_release(ring_state)
             ring_state.advance()
-        if const_expr(result_mbar is not None):
-            with cute.arch.elect_one():
-                tcgen05.commit(result_mbar, 3, self.group)
+            if const_expr(s == 1 and lent_mbar is not None):
+                with cute.arch.elect_one():
+                    tcgen05.commit(lent_mbar, 3, self.group)
+        with cute.arch.elect_one():
+            tcgen05.commit(grad_mbar, 3, self.group)
         return ring_state
 
     @staticmethod
@@ -509,6 +515,32 @@ class FlashAttentionBackwardHd512Sm100:
         copy = tcgen05.make_tmem_copy(atom, bank).get_slice(cute.arch.thread_idx()[0] % 128)
         cute.copy(copy, values, copy.partition_D(bank))
         cute.arch.fence_view_async_tmem_store()
+
+    def _streamed(self, dq: bool, x_head, first, count, t):
+        # (head, tile) of step t: dKV goes through the tiles of one query head after the other.
+        if const_expr(dq):
+            return x_head, first + t
+        return x_head + t // count, first + t % count
+
+    def _score_ptr(self, dq: bool, ptr, odd, i):
+        # TMEM address of S (i = 0) or dP (i = 1)
+        if const_expr(dq):
+            return ptr + 256 + odd * self.n + i * (self.n // 2)
+        return ptr + 256 * i + 64 * (self.STRIPES - 1)
+
+    def _score_bank(self, dq: bool, ptr, odd, i):
+        return self._bank(self._score_ptr(dq, ptr, odd, i), self.n // 2)
+
+    @cute.jit
+    def _fetch_stats(self, l, d, lse, dpsum, seq, batch, tid, head, tile):
+        if tid < self.n:
+            q_safe = cutlass.min(tile * self.n + tid, seq.seqlen_q - 1)
+            if const_expr(seq.has_cu_seqlens_q):
+                l[tid] = lse[head, seq.padded_offset_q + q_safe]
+                d[tid] = dpsum[head, seq.padded_offset_q + q_safe]
+            else:
+                l[tid] = lse[batch, head, q_safe]
+                d[tid] = dpsum[batch, head, q_safe]
 
     @cute.jit
     def _wait_umma(self, mbar_ptr, phase):
@@ -551,10 +583,8 @@ class FlashAttentionBackwardHd512Sm100:
         dq: cutlass.Constexpr,
         s,
         raw,
-        p_panel,
         row,
         col,
-        local_col,
         owner,
         owner_base,
         streamed,
@@ -588,14 +618,15 @@ class FlashAttentionBackwardHd512Sm100:
                 transpose_indices=not dq,
             )
         factor = utils.LOG2_E if const_expr(self.score_mod is not None) else scale * utils.LOG2_E
+        # Load the whole LSE fragment before computing P so the exponentials can overlap.
+        l_reg = cute.make_rmem_tensor(width, Float32) if const_expr(not dq) else None
+        if const_expr(not dq):
+            cute.autovec_copy(cute.local_tile(lse, (width,), (col // width,)), l_reg)
         if const_expr(self.mask_mod is None):
             if self._is_interior_tile(dq, owner_base, streamed, seq, left, right):
                 for j in cutlass.range_constexpr(width):
-                    l_val = lse if const_expr(dq) else lse[col + j]
-                    prob = cute.math.exp2(s[j] * factor - l_val, fastmath=True)
-                    s[j] = prob
-                    if const_expr(not dq):
-                        p_panel[row, local_col + j] = prob.to(self.dtype)
+                    l_val = lse if const_expr(dq) else l_reg[j]
+                    s[j] = cute.math.exp2(s[j] * factor - l_val, fastmath=True)
             else:
                 for j in cutlass.range_constexpr(width):
                     a, b = idx[j]
@@ -608,13 +639,10 @@ class FlashAttentionBackwardHd512Sm100:
                         keep = keep & (k >= center - left)
                     if const_expr(right is not None):
                         keep = keep & (k <= center + right)
-                    l_val = lse if const_expr(dq) else lse[col + j]
-                    prob = (
+                    l_val = lse if const_expr(dq) else l_reg[j]
+                    s[j] = (
                         cute.math.exp2(s[j] * factor - l_val, fastmath=True) if keep else Float32(0)
                     )
-                    s[j] = prob
-                    if const_expr(not dq):
-                        p_panel[row, local_col + j] = prob.to(self.dtype)
         else:
             for j in cutlass.range_constexpr(width):
                 a, b = idx[j]
@@ -631,11 +659,24 @@ class FlashAttentionBackwardHd512Sm100:
                     seq,
                     aux,
                 )
-                l_val = lse if const_expr(dq) else lse[col + j]
-                prob = cute.math.exp2(s[j] * factor - l_val, fastmath=True) if keep else Float32(0)
-                s[j] = prob
-                if const_expr(not dq):
-                    p_panel[row, local_col + j] = prob.to(self.dtype)
+                l_val = lse if const_expr(dq) else l_reg[j]
+                s[j] = cute.math.exp2(s[j] * factor - l_val, fastmath=True) if keep else Float32(0)
+
+    @cute.jit
+    def _pack(self, values):
+        out = cute.make_rmem_tensor(self.n // 4, self.dtype)
+        out.store(
+            cute.make_tensor(values.iterator, cute.make_layout(self.n // 4)).load().to(self.dtype)
+        )
+        return out
+
+    @cute.jit
+    def _store_panel(self, panel, row, local_col, values):
+        # One row of this thread: 8 values share a 16-byte piece of the swizzled layout.
+        width = self.n // 4
+        cute.autovec_copy(
+            values, cute.local_tile(panel[row, None], (width,), (local_col // width,))
+        )
 
     @cute.jit
     def _pointwise_ds(
@@ -644,10 +685,8 @@ class FlashAttentionBackwardHd512Sm100:
         prob,
         raw,
         dp,
-        ds_panel,
         row,
         col,
-        local_col,
         owner,
         streamed,
         batch,
@@ -689,25 +728,24 @@ class FlashAttentionBackwardHd512Sm100:
                 constant_q_idx=None,
                 transpose_indices=not dq,
             )
-        for j in cutlass.range_constexpr(width):
             # A singular callback derivative can turn a masked zero into NaN.
             # Re-mask *after* the chain rule, before dS enters either MMA.
-            if const_expr(self.score_mod is not None):
+            for j in cutlass.range_constexpr(width):
                 dp[j] = dp[j] if prob[j] != 0.0 else Float32(0)
-            ds_panel[row, local_col + j] = dp[j].to(self.dtype)
 
     @cute.jit
     def _store(self, ptr, out, batch, head, row, offset, scale, empty, size):
-        # Each consumer WG drains 64 of the 128 physical columns per instruction.
+        # Layout B: lanes 0..63 hold the first 64 features of a stripe, lanes 64..127 the
+        # other 64. Each consumer WG drains two of the four stripes.
         tid = cute.arch.thread_idx()[0]
         if const_expr(cute.rank(out) == 4):
             dst = out[row, None, head, batch]
         else:
             dst = out[offset + row, None, head]
-        for j in cutlass.range_constexpr(2):
+        for j in cutlass.range_constexpr(self.STRIPES // 2):
+            stripe = 2 * j + tid // 128
             for part in cutlass.range_constexpr(2):
-                base = (tid // 128) * 64 + part * 32
-                bank = self._bank(ptr + j * 128 + base, 32)
+                bank = self._bank(ptr + stripe * 64 + part * 32, 32)
                 vals = self._read(bank)
                 if empty:
                     vals.fill(0.0)
@@ -717,7 +755,7 @@ class FlashAttentionBackwardHd512Sm100:
                         self.dtype
                     )
                 )
-                start = j * 256 + ((tid % 128) // 64) * 128 + base
+                start = stripe * 128 + ((tid % 128) // 64) * 64 + part * 32
                 tile = cute.local_tile(dst, (32,), (start // 32,))
                 if row < size:
                     cute.autovec_copy(converted, tile)
@@ -754,14 +792,14 @@ class FlashAttentionBackwardHd512Sm100:
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         elem_bytes = self.dtype.width // 8
-        tx_slot = self.n * 128 * elem_bytes
+        tx_slot = self.n * self.h_panel * elem_bytes
 
         one_warp = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
         two_ctas = pipeline.CooperativeGroup(pipeline.Agent.Thread, 2)
         pipeline_ring = replace(
             pipeline.PipelineTmaUmma.create(
                 barrier_storage=storage.ring_mbar.data_ptr(),
-                num_stages=self.RING_STAGES,
+                num_stages=self.RING_SLOTS,
                 producer_group=one_warp,
                 consumer_group=one_warp,
                 tx_count=tx_slot,
@@ -771,56 +809,35 @@ class FlashAttentionBackwardHd512Sm100:
             producer_mask=Int32(3),
             consumer_mask=Int32(3),
         )
-        pipeline_ds = replace(
-            fa_pipeline.PipelineAsyncUmma.create(
-                barrier_storage=storage.ds_mbar.data_ptr(),
-                num_stages=1,
-                producer_group=two_ctas,
-                consumer_group=one_warp,
-                cta_layout_vmnk=cluster,
-                defer_sync=True,
-            ),
-            producer_mask=Int32(0),
-            consumer_mask=Int32(3),
+        # Consumers of both CTAs signal the MMA warp of rank 0.
+        pipeline_panel, pipeline_park = (
+            replace(
+                fa_pipeline.PipelineAsyncUmma.create(
+                    barrier_storage=mbar.data_ptr(),
+                    num_stages=1,
+                    producer_group=two_ctas,
+                    consumer_group=one_warp,
+                    cta_layout_vmnk=cluster,
+                    defer_sync=True,
+                ),
+                producer_mask=Int32(0),
+                consumer_mask=Int32(3),
+            )
+            for mbar in (storage.panel_mbar, storage.park_mbar)
         )
-        pipeline_p = None
-        pipeline_park = None
-        if const_expr(not dq):
-            pipeline_p = replace(
-                fa_pipeline.PipelineAsyncUmma.create(
-                    barrier_storage=storage.p_mbar.data_ptr(),
-                    num_stages=1,
-                    producer_group=two_ctas,
-                    consumer_group=one_warp,
-                    cta_layout_vmnk=cluster,
-                    defer_sync=True,
-                ),
-                producer_mask=Int32(0),
-                consumer_mask=Int32(3),
-            )
-            pipeline_park = replace(
-                fa_pipeline.PipelineAsyncUmma.create(
-                    barrier_storage=storage.park_mbar.data_ptr(),
-                    num_stages=1,
-                    producer_group=two_ctas,
-                    consumer_group=one_warp,
-                    cta_layout_vmnk=cluster,
-                    defer_sync=True,
-                ),
-                producer_mask=Int32(0),
-                consumer_mask=Int32(3),
-            )
 
-        owner_mbar = storage.owner_mbar.ptr
+        owner_mbars = storage.owner_mbar.data_ptr()
         s_mbars = storage.s_mbar.data_ptr()
-        dp_mbar = storage.dp_mbar.ptr
-        g_mbar = storage.g_mbar.ptr
+        dp_mbars = storage.dp_mbar.data_ptr()
+        lent_mbar = storage.lent_mbar.ptr
+        grad_mbar = storage.grad_mbar.ptr
         if tid == 0:
-            cute.arch.mbarrier_init(owner_mbar, 1)
-            cute.arch.mbarrier_init(s_mbars + 0, 1)
-            cute.arch.mbarrier_init(s_mbars + 1, 1)
-            cute.arch.mbarrier_init(dp_mbar, 1)
-            cute.arch.mbarrier_init(g_mbar, 1)
+            for i in cutlass.range_constexpr(2):
+                cute.arch.mbarrier_init(owner_mbars + i, 1)
+                cute.arch.mbarrier_init(s_mbars + i, 1)
+                cute.arch.mbarrier_init(dp_mbars + i, 1)
+            cute.arch.mbarrier_init(lent_mbar, 1)
+            cute.arch.mbarrier_init(grad_mbar, 1)
 
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=1,
@@ -844,14 +861,14 @@ class FlashAttentionBackwardHd512Sm100:
         sb = storage.b.get_tensor(a_staged.outer, swizzle=a_staged.inner)
         sx = storage.x.get_tensor(b_staged.outer, swizzle=b_staged.inner)
         bt = storage.x.get_tensor(bt_staged.outer, swizzle=bt_staged.inner)
-        sds = storage.ds.get_tensor(p_staged.outer, swizzle=p_staged.inner)
-        sp = (
-            storage.p.get_tensor(p_staged.outer, swizzle=p_staged.inner)
-            if const_expr(not dq)
-            else None
-        )
+        panel = storage.panel.get_tensor(p_staged.outer, swizzle=p_staged.inner)
 
         pipeline.pipeline_init_wait(cluster_shape_mn=cluster)
+
+        # TMEM columns. dQ: dQ [0, 256), then (S, dP) of even and of odd steps.
+        # dKV: dV [0, 256), dK [256, 512); S and dP borrow the start of their last stripes.
+        w_half = self.n // 2
+        w_quarter = self.n // 4
 
         # Control warpgroup (warps 8..11) donates registers immediately (2 * 232 + 40 = 504).
         if warp >= 8:
@@ -877,11 +894,17 @@ class FlashAttentionBackwardHd512Sm100:
                     thr_grad = grad.get_slice(rank)
                     if rank == 0:
                         with cute.arch.elect_one():
-                            cute.arch.mbarrier_arrive_and_expect_tx(
-                                owner_mbar, 2 * 2 * 64 * 512 * elem_bytes
-                            )
+                            for i in cutlass.range_constexpr(2):
+                                cute.arch.mbarrier_arrive_and_expect_tx(
+                                    owner_mbars + i, 2 * 64 * 512 * elem_bytes
+                                )
+                    ring_prod = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Producer, self.RING_SLOTS
+                    )
+                    # X is K or Q (for S), Y is V or dO (for dP). S(0) starts before b is there.
+                    x_head = head // self.ratio if const_expr(dq) else head * self.ratio
                     for i in cutlass.range_constexpr(2):
-                        for s in cutlass.range_constexpr(self.RING_STAGES):
+                        for s in cutlass.range_constexpr(self.PARTS):
                             self._load_panel(
                                 "owner",
                                 atoms[i],
@@ -894,132 +917,89 @@ class FlashAttentionBackwardHd512Sm100:
                                 offset,
                                 block,
                                 s,
-                                owner_mbar,
+                                owner_mbars + i,
                             )
-                    ring_prod = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Producer, self.RING_STAGES
-                    )
-                    if const_expr(dq):
-                        h_kv = head // self.ratio
                         ring_prod = self._load_product(
                             "score",
-                            atoms[2],
-                            maps[2],
-                            desc[2],
+                            atoms[2 + i],
+                            maps[2 + i],
+                            desc[2 + i],
                             sx,
                             thr_score,
-                            h_kv,
+                            x_head,
                             batch,
                             other_offset,
                             first,
                             pipeline_ring,
                             ring_prod,
                         )
-                        for t in cutlass.range(steps, unroll=1):
-                            sb_idx = first + t
+                    for t in cutlass.range(steps, unroll=1):
+                        head_t, tile_t = self._streamed(dq, x_head, first, count, t)
+                        head_n, tile_n = self._streamed(dq, x_head, first, count, t + 1)
+                        if const_expr(dq):
+                            if t + 1 < steps:
+                                for i in cutlass.range_constexpr(2):
+                                    ring_prod = self._load_product(
+                                        "score",
+                                        atoms[2 + i],
+                                        maps[2 + i],
+                                        desc[2 + i],
+                                        sx,
+                                        thr_score,
+                                        head_n,
+                                        batch,
+                                        other_offset,
+                                        tile_n,
+                                        pipeline_ring,
+                                        ring_prod,
+                                    )
                             ring_prod = self._load_product(
-                                "score",
-                                atoms[3],
-                                maps[3],
-                                desc[3],
-                                sx,
-                                thr_score,
-                                h_kv,
+                                "grad",
+                                atoms[4],
+                                maps[4],
+                                desc[4],
+                                bt,
+                                thr_grad,
+                                head_t,
                                 batch,
                                 other_offset,
-                                sb_idx,
+                                tile_t,
                                 pipeline_ring,
                                 ring_prod,
                             )
-                            if t + 1 < steps:
+                        else:
+                            for i in cutlass.range_constexpr(2):
+                                # dO^T for dV, then Q^T for dK
+                                g = const_expr(5 - i)
                                 ring_prod = self._load_product(
-                                    "score",
-                                    atoms[2],
-                                    maps[2],
-                                    desc[2],
-                                    sx,
-                                    thr_score,
-                                    h_kv,
+                                    "grad",
+                                    atoms[g],
+                                    maps[g],
+                                    desc[g],
+                                    bt,
+                                    thr_grad,
+                                    head_t,
                                     batch,
                                     other_offset,
-                                    sb_idx + 1,
+                                    tile_t,
                                     pipeline_ring,
                                     ring_prod,
                                 )
-                            ring_prod = self._load_product(
-                                "grad",
-                                atoms[4],
-                                maps[4],
-                                desc[4],
-                                bt,
-                                thr_grad,
-                                h_kv,
-                                batch,
-                                other_offset,
-                                sb_idx,
-                                pipeline_ring,
-                                ring_prod,
-                            )
-                    else:
-                        for t in cutlass.range(steps, unroll=1):
-                            hq = head * self.ratio + t // count
-                            sb_idx = first + t % count
-                            ring_prod = self._load_product(
-                                "score",
-                                atoms[2],
-                                maps[2],
-                                desc[2],
-                                sx,
-                                thr_score,
-                                hq,
-                                batch,
-                                other_offset,
-                                sb_idx,
-                                pipeline_ring,
-                                ring_prod,
-                            )
-                            ring_prod = self._load_product(
-                                "score",
-                                atoms[3],
-                                maps[3],
-                                desc[3],
-                                sx,
-                                thr_score,
-                                hq,
-                                batch,
-                                other_offset,
-                                sb_idx,
-                                pipeline_ring,
-                                ring_prod,
-                            )
-                            ring_prod = self._load_product(
-                                "grad",
-                                atoms[5],
-                                maps[5],
-                                desc[5],
-                                bt,
-                                thr_grad,
-                                hq,
-                                batch,
-                                other_offset,
-                                sb_idx,
-                                pipeline_ring,
-                                ring_prod,
-                            )
-                            ring_prod = self._load_product(
-                                "grad",
-                                atoms[4],
-                                maps[4],
-                                desc[4],
-                                bt,
-                                thr_grad,
-                                hq,
-                                batch,
-                                other_offset,
-                                sb_idx,
-                                pipeline_ring,
-                                ring_prod,
-                            )
+                                if t + 1 < steps:
+                                    ring_prod = self._load_product(
+                                        "score",
+                                        atoms[2 + i],
+                                        maps[2 + i],
+                                        desc[2 + i],
+                                        sx,
+                                        thr_score,
+                                        head_n,
+                                        batch,
+                                        other_offset,
+                                        tile_n,
+                                        pipeline_ring,
+                                        ring_prod,
+                                    )
                     pipeline_ring.producer_tail(ring_prod)
             elif warp == self.MMA_WARP:
                 _, _, _, _, _, _, _, _, _, steps = self._work_info(
@@ -1029,82 +1009,73 @@ class FlashAttentionBackwardHd512Sm100:
                 allocator.wait_for_alloc()
                 ptr = allocator.retrieve_ptr(Float32)
                 if rank == 0 and steps > 0:
-                    self._wait_umma(owner_mbar, Int32(0))
                     ring_cons = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Consumer, self.RING_STAGES
+                        pipeline.PipelineUserType.Consumer, self.RING_SLOTS
                     )
-                    w_half = self.n // 2
-                    if const_expr(dq):
-                        dq_acc = tuple(self._bank(ptr + j * 128, 128) for j in range(2))
-                        dp_bank = self._bank(ptr + 256 + w_half, w_half)
-                        s0_bank = self._bank(ptr + 256, w_half)
+                    for i in cutlass.range_constexpr(2):
+                        self._wait_umma(owner_mbars + i, Int32(0))
                         ring_cons = self._mma_score(
-                            score, s0_bank, sa, sx, s_mbars + 0, pipeline_ring, ring_cons
+                            score,
+                            self._score_bank(dq, ptr, Int32(0), i),
+                            (sa, sb)[i],
+                            sx,
+                            (s_mbars, dp_mbars)[i] + 0,
+                            pipeline_ring,
+                            ring_cons,
                         )
-                        for t in cutlass.range(steps, unroll=1):
-                            ring_cons = self._mma_score(
-                                score, dp_bank, sb, sx, dp_mbar, pipeline_ring, ring_cons
-                            )
+                    for t in cutlass.range(steps, unroll=1):
+                        odd = (t + 1) & 1
+                        if const_expr(dq):
                             if t + 1 < steps:
-                                next_t = t + 1
-                                s_next_bank = self._bank(ptr + 256 + (next_t & 1) * self.n, w_half)
-                                ring_cons = self._mma_score(
-                                    score,
-                                    s_next_bank,
-                                    sa,
-                                    sx,
-                                    s_mbars + (next_t & 1),
-                                    pipeline_ring,
-                                    ring_cons,
-                                )
-                            self._wait_consumers(pipeline_ds, t & 1)
+                                for i in cutlass.range_constexpr(2):
+                                    ring_cons = self._mma_score(
+                                        score,
+                                        self._score_bank(dq, ptr, odd, i),
+                                        (sa, sb)[i],
+                                        sx,
+                                        (s_mbars, dp_mbars)[i] + odd,
+                                        pipeline_ring,
+                                        ring_cons,
+                                    )
+                            self._wait_consumers(pipeline_panel, t & 1)
                             ring_cons = self._mma_grad(
                                 grad,
-                                dq_acc,
-                                sds,
-                                bt,
-                                t == 0,
-                                g_mbar,
-                                pipeline_ring,
-                                ring_cons,
-                            )
-                    else:
-                        tmp = ptr + (512 - self.n)
-                        s_kv_bank = self._bank(tmp, w_half)
-                        dp_kv_bank = self._bank(tmp + w_half, w_half)
-                        dv_acc = tuple(self._bank(ptr + j * 128, 128) for j in range(2))
-                        dk_acc = tuple(self._bank(ptr + 256 + j * 128, 128) for j in range(2))
-                        for t in cutlass.range(steps, unroll=1):
-                            phase = t & 1
-                            self._wait_consumers(pipeline_park, phase)
-                            ring_cons = self._mma_score(
-                                score, s_kv_bank, sa, sx, s_mbars + 0, pipeline_ring, ring_cons
-                            )
-                            ring_cons = self._mma_score(
-                                score, dp_kv_bank, sb, sx, dp_mbar, pipeline_ring, ring_cons
-                            )
-                            self._wait_consumers(pipeline_p, phase)
-                            ring_cons = self._mma_grad(
-                                grad,
-                                dv_acc,
-                                sp,
+                                ptr,
+                                panel,
                                 bt,
                                 t == 0,
                                 None,
+                                grad_mbar,
                                 pipeline_ring,
                                 ring_cons,
                             )
-                            self._wait_consumers(pipeline_ds, phase)
-                            ring_cons = self._mma_grad(
-                                grad,
-                                dk_acc,
-                                sds,
-                                bt,
-                                t == 0,
-                                g_mbar,
-                                pipeline_ring,
-                                ring_cons,
-                            )
+                        else:
+                            # Phases: the panel holds P in even and dS in odd fillings, and the
+                            # lent columns are those of dV in even and of dK in odd parkings.
+                            for i in cutlass.range_constexpr(2):
+                                self._wait_consumers(pipeline_panel, Int32(i))
+                                ring_cons = self._mma_grad(
+                                    grad,
+                                    ptr + 256 * i,
+                                    panel,
+                                    bt,
+                                    t == 0,
+                                    lent_mbar,
+                                    grad_mbar,
+                                    pipeline_ring,
+                                    ring_cons,
+                                )
+                                if t + 1 < steps:
+                                    self._wait_consumers(pipeline_park, Int32(i))
+                                    ring_cons = self._mma_score(
+                                        score,
+                                        self._score_bank(dq, ptr, odd, i),
+                                        (sa, sb)[i],
+                                        sx,
+                                        (s_mbars, dp_mbars)[i] + odd,
+                                        pipeline_ring,
+                                        ring_cons,
+                                    )
                 allocator.relinquish_alloc_permit()
                 tmem_alloc_barrier.arrive_and_wait()
                 allocator.free(ptr)
@@ -1122,8 +1093,6 @@ class FlashAttentionBackwardHd512Sm100:
             ptr = allocator.retrieve_ptr(Float32)
 
             wg = tid // 128
-            w_half = self.n // 2
-            w_quarter = self.n // 4
             owner_base = block * 128
             owner = owner_base + rank * 64
             row = tid % 64
@@ -1132,12 +1101,7 @@ class FlashAttentionBackwardHd512Sm100:
             col = panel_h * w_half + local_col
 
             logical_panel = cute.make_ordered_layout((64, self.k_panel), order=(0, 1))
-            ds_panel = cute.composition(sds[None, None, None, panel_h], logical_panel)
-            p_panel = (
-                cute.composition(sp[None, None, None, panel_h], logical_panel)
-                if const_expr(not dq)
-                else None
-            )
+            my_panel = cute.composition(panel[None, None, None, panel_h], logical_panel)
 
             if const_expr(dq):
                 l, d = Float32(0), Float32(0)
@@ -1154,165 +1118,129 @@ class FlashAttentionBackwardHd512Sm100:
                 l, d = stats[None, 0], stats[None, 1]
 
             if steps > 0:
-                if const_expr(dq):
-                    dp_sub = self._bank(ptr + 256 + w_half + wg * w_quarter, w_quarter)
-                    for t in cutlass.range(steps, unroll=1):
-                        sb_idx = first + t
-                        streamed = sb_idx * self.n
-                        self._wait_umma(s_mbars + (t & 1), (t >> 1) & 1)
-                        s_sub = self._bank(ptr + 256 + (t & 1) * self.n + wg * w_quarter, w_quarter)
-                        prob = self._read(s_sub)
-                        raw = (
-                            cute.make_rmem_tensor_like(prob)
-                            if const_expr(self.score_mod is not None)
-                            else None
-                        )
-                        self._pointwise_prob(
-                            True,
-                            prob,
-                            raw,
-                            None,
-                            row,
-                            col,
-                            local_col,
-                            owner,
-                            owner_base,
-                            streamed,
-                            batch,
-                            head,
-                            seq,
-                            l,
-                            scale,
-                            left,
-                            right,
-                            aux,
-                        )
-                        self._wait_umma(dp_mbar, t & 1)
-                        dp = self._read(dp_sub)
+                x_head = head if const_expr(dq) else head * self.ratio
+                if const_expr(not dq):
+                    dv_cols = self._make_frag(self._bank(ptr, w_quarter))
+                    self._fetch_stats(
+                        l,
+                        d,
+                        lse,
+                        dpsum,
+                        seq,
+                        batch,
+                        tid,
+                        *self._streamed(dq, x_head, first, count, 0),
+                    )
+                    cute.arch.fence_view_async_shared()
+                    consumer_barrier.arrive_and_wait()
+                for t in cutlass.range(steps, unroll=1):
+                    head_t, tile_t = self._streamed(dq, x_head, first, count, t)
+                    streamed = tile_t * self.n
+                    s_sub, dp_sub = (
+                        self._bank(self._score_ptr(dq, ptr, t & 1, i) + wg * w_quarter, w_quarter)
+                        for i in range(2)
+                    )
+                    # P(t)
+                    self._wait_umma(s_mbars + (t & 1), (t >> 1) & 1)
+                    prob = self._read(s_sub)
+                    if const_expr(not dq):
+                        dk_cols = self._make_frag(dp_sub)
                         if t > 0:
-                            self._wait_umma(g_mbar, (t - 1) & 1)
-                        self._pointwise_ds(
-                            True,
-                            prob,
-                            raw,
-                            dp,
-                            ds_panel,
-                            row,
-                            col,
-                            local_col,
-                            owner,
-                            streamed,
-                            batch,
-                            head,
-                            seq,
-                            d,
-                            scale,
-                            aux,
-                        )
-                        self._publish_consumers(pipeline_ds, consumer_barrier, True)
-                    self._wait_umma(g_mbar, (steps - 1) & 1)
-                else:
-                    tmp = ptr + (512 - self.n)
-                    lo_bank = self._bank(tmp + wg * w_quarter, w_quarter)
-                    hi_bank = self._bank(tmp + w_half + wg * w_quarter, w_quarter)
-                    for t in cutlass.range(steps, unroll=1):
+                            # Give dV its columns back and take those of dK.
+                            self._restore(s_sub, dv_cols)
+                            self._wait_umma(lent_mbar, Int32(1))
+                            self._read_into(dp_sub, dk_cols)
+                            self._publish_consumers(pipeline_park, consumer_barrier, False)
+                    raw = (
+                        cute.make_rmem_tensor_like(prob)
+                        if const_expr(self.score_mod is not None)
+                        else None
+                    )
+                    self._pointwise_prob(
+                        dq,
+                        prob,
+                        raw,
+                        row,
+                        col,
+                        owner,
+                        owner_base,
+                        streamed,
+                        batch,
+                        head_t,
+                        seq,
+                        l,
+                        scale,
+                        left,
+                        right,
+                        aux,
+                    )
+                    if const_expr(not dq):
+                        packed = self._pack(prob)
                         if t > 0:
-                            self._wait_umma(g_mbar, (t - 1) & 1)
-                        hq = head * self.ratio + t // count
-                        sb_idx = first + t % count
-                        streamed = sb_idx * self.n
-                        if tid < self.n:
-                            q_safe = cutlass.min(streamed + tid, seq.seqlen_q - 1)
-                            if const_expr(seq.has_cu_seqlens_q):
-                                l[tid] = lse[hq, seq.padded_offset_q + q_safe]
-                                d[tid] = dpsum[hq, seq.padded_offset_q + q_safe]
-                            else:
-                                l[tid] = lse[batch, hq, q_safe]
-                                d[tid] = dpsum[batch, hq, q_safe]
-                        lo = self._make_frag(lo_bank)
-                        hi = self._make_frag(hi_bank)
+                            self._wait_umma(grad_mbar, Int32(1))
+                        self._store_panel(my_panel, row, local_col, packed)
+                        self._publish_consumers(pipeline_panel, consumer_barrier, True)
+                    # dS(t)
+                    self._wait_umma(dp_mbars + (t & 1), (t >> 1) & 1)
+                    dp = self._read(dp_sub)
+                    if const_expr(not dq):
                         if t > 0:
-                            self._read_into(lo_bank, lo)
-                            self._read_into(hi_bank, hi)
-                        self._publish_consumers(pipeline_park, consumer_barrier, False)
+                            self._restore(dp_sub, dk_cols)
+                    self._pointwise_ds(
+                        dq,
+                        prob,
+                        raw,
+                        dp,
+                        row,
+                        col,
+                        owner,
+                        streamed,
+                        batch,
+                        head_t,
+                        seq,
+                        d,
+                        scale,
+                        aux,
+                    )
+                    packed_ds = self._pack(dp)
+                    if const_expr(dq):
+                        if t > 0:
+                            self._wait_umma(grad_mbar, (t - 1) & 1)
+                    else:
+                        # dK reuses this barrier even when no next S needs the stripe.
+                        self._wait_umma(lent_mbar, Int32(0))
+                        if t + 1 < steps:
+                            self._read_into(s_sub, dv_cols)
+                            self._publish_consumers(pipeline_park, consumer_barrier, False)
+                            self._fetch_stats(
+                                l,
+                                d,
+                                lse,
+                                dpsum,
+                                seq,
+                                batch,
+                                tid,
+                                *self._streamed(dq, x_head, first, count, t + 1),
+                            )
+                        self._wait_umma(grad_mbar, Int32(0))
+                    self._store_panel(my_panel, row, local_col, packed_ds)
+                    self._publish_consumers(pipeline_panel, consumer_barrier, True)
 
-                        self._wait_umma(s_mbars + 0, t & 1)
-                        prob = self._read(lo_bank)
-                        if t > 0:
-                            self._restore(lo_bank, lo)
-                        raw = (
-                            cute.make_rmem_tensor_like(prob)
-                            if const_expr(self.score_mod is not None)
-                            else None
-                        )
-                        self._pointwise_prob(
-                            False,
-                            prob,
-                            raw,
-                            p_panel,
-                            row,
-                            col,
-                            local_col,
-                            owner,
-                            owner_base,
-                            streamed,
-                            batch,
-                            hq,
-                            seq,
-                            l,
-                            scale,
-                            left,
-                            right,
-                            aux,
-                        )
-                        self._publish_consumers(pipeline_p, consumer_barrier, True)
-
-                        self._wait_umma(dp_mbar, t & 1)
-                        dp = self._read(hi_bank)
-                        if t > 0:
-                            self._restore(hi_bank, hi)
-                        self._pointwise_ds(
-                            False,
-                            prob,
-                            raw,
-                            dp,
-                            ds_panel,
-                            row,
-                            col,
-                            local_col,
-                            owner,
-                            streamed,
-                            batch,
-                            hq,
-                            seq,
-                            d,
-                            scale,
-                            aux,
-                        )
-                        self._publish_consumers(pipeline_ds, consumer_barrier, True)
-                    self._wait_umma(g_mbar, (steps - 1) & 1)
-
-            self._store(
-                ptr if const_expr(dq) else ptr + 256,
-                outputs[0],
-                batch,
-                head,
-                owner + row,
-                offset,
-                scale,
-                steps == 0,
-                size,
-            )
-            if const_expr(not dq):
+            if const_expr(dq):
+                if steps > 0:
+                    self._wait_umma(grad_mbar, (steps - 1) & 1)
                 self._store(
-                    ptr,
-                    outputs[1],
-                    batch,
-                    head,
-                    owner + row,
-                    offset,
-                    Float32(1),
-                    steps == 0,
-                    size,
+                    ptr, outputs[0], batch, head, owner + row, offset, scale, steps == 0, size
+                )
+            else:
+                # dV is complete since the last dS; dK's last product still runs.
+                self._store(
+                    ptr, outputs[1], batch, head, owner + row, offset, Float32(1), steps == 0, size
+                )
+                if steps > 0:
+                    self._wait_umma(lent_mbar, Int32(1))
+                    self._wait_umma(grad_mbar, Int32(1))
+                self._store(
+                    ptr + 256, outputs[0], batch, head, owner + row, offset, scale, steps == 0, size
                 )
             tmem_alloc_barrier.arrive()
