@@ -1218,8 +1218,7 @@ class FlashAttentionBackwardHd512Sm100:
                     lo_bank = self._bank(tmp + wg * w_quarter, w_quarter)
                     hi_bank = self._bank(tmp + w_half + wg * w_quarter, w_quarter)
                     for t in cutlass.range(steps, unroll=1):
-                        if t > 0:
-                            self._wait_umma(g_mbar, (t - 1) & 1)
+                        # The preceding dS rendezvous freed stats. Refill during dK.
                         hq = head * self.ratio + t // count
                         sb_idx = first + t % count
                         streamed = sb_idx * self.n
@@ -1234,6 +1233,7 @@ class FlashAttentionBackwardHd512Sm100:
                         lo = self._make_frag(lo_bank)
                         hi = self._make_frag(hi_bank)
                         if t > 0:
+                            self._wait_umma(g_mbar, (t - 1) & 1)
                             self._read_into(lo_bank, lo)
                             self._read_into(hi_bank, hi)
                         self._publish_consumers(pipeline_park, consumer_barrier, False)
