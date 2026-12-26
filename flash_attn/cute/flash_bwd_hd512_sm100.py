@@ -14,7 +14,7 @@ then owns all N columns of 64 rows of C. Each logical gradient takes two
 N256 feature stripes (two K-halves of N/2 streamed rows each). In dQ, S(t+1)
 alternates across two TMEM score banks so S(t+1) overlaps dS(t). In dKV, each
 consumer warpgroup parks and restores its own exact N/4 physical TMEM columns
-of dK's high stripe: S -> restore low -> write P -> launch dV overlaps dP LDT,
+of dK's first stripe: S -> restore low -> write P -> launch dV overlaps dP LDT,
 restore high, and dS pointwise before dK runs.
 """
 
@@ -211,7 +211,7 @@ class FlashAttentionBackwardHd512Sm100:
             park_mbar: cute.struct.MemRange[Int64, 2]
             free: Int64
             addr: Int32
-            stats: cute.struct.MemRange[Float32, stats_size]
+            stats: cute.struct.Align[cute.struct.MemRange[Float32, stats_size], 16]
             a: data
             b: data
             x: slot
@@ -455,6 +455,7 @@ class FlashAttentionBackwardHd512Sm100:
         result_mbar,
         pipeline_ring,
         ring_state,
+        first_stripe_mbar=None,
     ):
         for s in cutlass.range_constexpr(self.RING_STAGES):
             j, h = const_expr(s // 2), const_expr(s % 2)
@@ -469,6 +470,9 @@ class FlashAttentionBackwardHd512Sm100:
             )
             pipeline_ring.consumer_release(ring_state)
             ring_state.advance()
+            if const_expr(first_stripe_mbar is not None and s == 1):
+                with cute.arch.elect_one():
+                    tcgen05.commit(first_stripe_mbar, 3, self.group)
         if const_expr(result_mbar is not None):
             with cute.arch.elect_one():
                 tcgen05.commit(result_mbar, 3, self.group)
@@ -546,6 +550,24 @@ class FlashAttentionBackwardHd512Sm100:
         return ok
 
     @cute.jit
+    def _read_stats(self, buf, col):
+        x = cute.make_rmem_tensor(self.n // 4, Float32)
+        for g in cutlass.range_constexpr(self.n // 16):
+            src = cute.local_tile(buf, (4,), (col // 4 + g,))
+            dst = cute.local_tile(x, (4,), (g,))
+            cute.autovec_copy(src, dst)
+        return x
+
+    @cute.jit
+    def _write_panel(self, x, panel, row, local_col):
+        flat = cute.make_tensor(x.iterator, cute.make_layout(self.n // 4))
+        converted = utils.cvt_f16(flat, self.dtype)
+        for g in cutlass.range_constexpr(self.n // 32):
+            src = cute.local_tile(converted, (8,), (g,))
+            dst = cute.local_tile(panel[row, None], (8,), (local_col // 8 + g,))
+            cute.autovec_copy(src, dst)
+
+    @cute.jit
     def _pointwise_prob(
         self,
         dq: cutlass.Constexpr,
@@ -591,11 +613,9 @@ class FlashAttentionBackwardHd512Sm100:
         if const_expr(self.mask_mod is None):
             if self._is_interior_tile(dq, owner_base, streamed, seq, left, right):
                 for j in cutlass.range_constexpr(width):
-                    l_val = lse if const_expr(dq) else lse[col + j]
+                    l_val = lse if const_expr(dq) else lse[j]
                     prob = cute.math.exp2(s[j] * factor - l_val, fastmath=True)
                     s[j] = prob
-                    if const_expr(not dq):
-                        p_panel[row, local_col + j] = prob.to(self.dtype)
             else:
                 for j in cutlass.range_constexpr(width):
                     a, b = idx[j]
@@ -608,13 +628,11 @@ class FlashAttentionBackwardHd512Sm100:
                         keep = keep & (k >= center - left)
                     if const_expr(right is not None):
                         keep = keep & (k <= center + right)
-                    l_val = lse if const_expr(dq) else lse[col + j]
+                    l_val = lse if const_expr(dq) else lse[j]
                     prob = (
                         cute.math.exp2(s[j] * factor - l_val, fastmath=True) if keep else Float32(0)
                     )
                     s[j] = prob
-                    if const_expr(not dq):
-                        p_panel[row, local_col + j] = prob.to(self.dtype)
         else:
             for j in cutlass.range_constexpr(width):
                 a, b = idx[j]
@@ -631,11 +649,11 @@ class FlashAttentionBackwardHd512Sm100:
                     seq,
                     aux,
                 )
-                l_val = lse if const_expr(dq) else lse[col + j]
+                l_val = lse if const_expr(dq) else lse[j]
                 prob = cute.math.exp2(s[j] * factor - l_val, fastmath=True) if keep else Float32(0)
                 s[j] = prob
-                if const_expr(not dq):
-                    p_panel[row, local_col + j] = prob.to(self.dtype)
+        if const_expr(not dq):
+            self._write_panel(s, p_panel, row, local_col)
 
     @cute.jit
     def _pointwise_ds(
@@ -659,7 +677,7 @@ class FlashAttentionBackwardHd512Sm100:
     ):
         width = self.n // 4
         for j in cutlass.range_constexpr(width):
-            d_val = dpsum if const_expr(dq) else dpsum[col + j]
+            d_val = dpsum if const_expr(dq) else dpsum[j]
             dp[j] = prob[j] * (dp[j] - d_val)
         if const_expr(self.score_mod is not None):
             idx = cute.domain_offset(
@@ -694,7 +712,7 @@ class FlashAttentionBackwardHd512Sm100:
             # Re-mask *after* the chain rule, before dS enters either MMA.
             if const_expr(self.score_mod is not None):
                 dp[j] = dp[j] if prob[j] != 0.0 else Float32(0)
-            ds_panel[row, local_col + j] = dp[j].to(self.dtype)
+        self._write_panel(dp, ds_panel, row, local_col)
 
     @cute.jit
     def _store(self, ptr, out, batch, head, row, offset, scale, empty, size):
@@ -1069,7 +1087,7 @@ class FlashAttentionBackwardHd512Sm100:
                                 ring_cons,
                             )
                     else:
-                        tmp = ptr + (512 - self.n)
+                        tmp = ptr + 256
                         s_kv_bank = self._bank(tmp, w_half)
                         dp_kv_bank = self._bank(tmp + w_half, w_half)
                         dv_acc = tuple(self._bank(ptr + j * 128, 128) for j in range(2))
@@ -1104,6 +1122,7 @@ class FlashAttentionBackwardHd512Sm100:
                                 g_mbar,
                                 pipeline_ring,
                                 ring_cons,
+                                s_mbars + 1,
                             )
                 allocator.relinquish_alloc_permit()
                 tmem_alloc_barrier.arrive_and_wait()
@@ -1212,12 +1231,10 @@ class FlashAttentionBackwardHd512Sm100:
                         self._publish_consumers(pipeline_ds, consumer_barrier, True)
                     self._wait_umma(g_mbar, (steps - 1) & 1)
                 else:
-                    tmp = ptr + (512 - self.n)
+                    tmp = ptr + 256
                     lo_bank = self._bank(tmp + wg * w_quarter, w_quarter)
                     hi_bank = self._bank(tmp + w_half + wg * w_quarter, w_quarter)
                     for t in cutlass.range(steps, unroll=1):
-                        if t > 0:
-                            self._wait_umma(g_mbar, (t - 1) & 1)
                         hq = head * self.ratio + t // count
                         sb_idx = first + t % count
                         streamed = sb_idx * self.n
@@ -1229,13 +1246,17 @@ class FlashAttentionBackwardHd512Sm100:
                             else:
                                 l[tid] = lse[batch, hq, q_safe]
                                 d[tid] = dpsum[batch, hq, q_safe]
+                        if t > 0:
+                            self._wait_umma(s_mbars + 1, (t - 1) & 1)
                         lo = self._make_frag(lo_bank)
                         hi = self._make_frag(hi_bank)
                         if t > 0:
                             self._read_into(lo_bank, lo)
                             self._read_into(hi_bank, hi)
                         self._publish_consumers(pipeline_park, consumer_barrier, False)
-
+                        if t > 0:
+                            self._wait_umma(g_mbar, (t - 1) & 1)
+                        l_reg = self._read_stats(l, col)
                         self._wait_umma(s_mbars + 0, t & 1)
                         prob = self._read(lo_bank)
                         if t > 0:
@@ -1259,14 +1280,14 @@ class FlashAttentionBackwardHd512Sm100:
                             batch,
                             hq,
                             seq,
-                            l,
+                            l_reg,
                             scale,
                             left,
                             right,
                             aux,
                         )
                         self._publish_consumers(pipeline_p, consumer_barrier, True)
-
+                        d_reg = self._read_stats(d, col)
                         self._wait_umma(dp_mbar, t & 1)
                         dp = self._read(hi_bank)
                         if t > 0:
@@ -1285,11 +1306,12 @@ class FlashAttentionBackwardHd512Sm100:
                             batch,
                             hq,
                             seq,
-                            d,
+                            d_reg,
                             scale,
                             aux,
                         )
                         self._publish_consumers(pipeline_ds, consumer_barrier, True)
+                    self._wait_umma(s_mbars + 1, (steps - 1) & 1)
                     self._wait_umma(g_mbar, (steps - 1) & 1)
 
             self._store(
