@@ -35,6 +35,7 @@ from flash_attn.cute.config import (
     select_bwd_config,
     select_fwd_config,
     select_mla_fwd_config,
+    sm100_kv_tiles_per_page,
     sparse_mla_qhead_tile,
     SWAPAB,
     needs_split_metadata,
@@ -1320,6 +1321,12 @@ def _flash_attn_fwd(
         else page_size % 64 == 0 if (mla_1cta_kb64 or (use_hd512 and not use_hd512_2cta))
         else page_size == config.tile_n
     )
+    # The standard kernel specializes the page lookup on the number of tiles per page.
+    kv_tiles_per_page = (
+        sm100_kv_tiles_per_page(page_size, config.tile_n)
+        if arch // 10 in (10, 11) and qv is None and not use_hd512 and not use_swapab
+        else None
+    )
 
     # SM90 / SM100 bound the V TMA loads of varlen / seqused_k calls by rewriting a per-CTA copy
     # of the V descriptor on device (see FlashAttentionForwardSm100 / Sm90 / Sm100SwapAB). One 128-byte slot
@@ -1385,7 +1392,7 @@ def _flash_attn_fwd(
         block_sparse_tensors is None or block_sparse_tensors.cu_total_m_blocks is None,
         block_sparse_tensors is None or block_sparse_tensors.cu_block_idx_offsets is None,
         arch,
-        paged_kv_tma,
+        kv_tiles_per_page if kv_tiles_per_page is not None else paged_kv_tma,
         q_subtile_factor,
         kv_subtile_factor,
         num_splits_dynamic is not None,
@@ -1653,7 +1660,7 @@ def _flash_attn_fwd(
                     prefix_idx=prefix_idx,
                 )
             else:
-                fwd_cls = FlashAttentionForwardSm100
+                fwd_cls = partial(FlashAttentionForwardSm100, kv_tiles_per_page=kv_tiles_per_page)
                 # SwapAB never runs block scales (config.SWAPAB.rejection).
                 mxfp8_kwargs = (
                     dict(
@@ -1676,7 +1683,6 @@ def _flash_attn_fwd(
                     score_mod=score_mod,
                     mask_mod=mask_mod,
                     has_aux_tensors=aux_tensors is not None,
-                    paged_kv_non_tma=not use_swapab and page_size not in [None, config.tile_n],
                     is_varlen_q=cu_seqlens_q is not None or seqused_q is not None,
                     q_subtile_factor=q_subtile_factor,
                     kv_subtile_factor=kv_subtile_factor,

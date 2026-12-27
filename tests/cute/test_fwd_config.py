@@ -239,6 +239,10 @@ def test_pack_gqa_resolves_before_dependent_policy(changes, pack_gqa, expected):
         ({"dtype": "torch.float16", "max_seqlen_q": 256, **_HD128}, {"use_2cta_instrs": False}),
         ({"dtype": "torch.float16", "max_seqlen_q": 257, **_HD128}, {"use_2cta_instrs": True}),
         ({"requested_num_splits": 4, **_HD128}, {"num_splits": 4, "use_2cta_instrs": False}),
+        # A fixed extent can keep N=64 even when the split count drops to one.
+        ({**_HD192, "page_size": 128, "max_seqlen_k": 8192, "total_k": 16384,
+          "requested_num_splits": 2, "seqlen_k_per_split": 8256},
+         {"num_splits": 1, "tile_n": 64, "use_2cta_instrs": True}),
         # hd256 decode uses 2CTA only while the grid fits one wave.
         ({**_HD256, "num_heads": 8, "num_heads_kv": 8, "max_seqlen_q": 1, "batch_size": 8},
          {"use_2cta_instrs": True}),
@@ -399,7 +403,7 @@ def test_split_selection(changes, expected_splits, expected_tile_n):
          dict(use_clc_scheduler=True, is_static_persistent=False), "CLC"),
         ({"max_seqlen_q": 1, "has_mask_mod": True, **_HD128},
          dict(use_s_ping_pong=True), "S ping-pong"),
-        ({**_HD192, "page_size": 128}, dict(tile_n=64, use_2cta_instrs=True), "2CTA"),
+        ({**_HD192, "page_size": 128}, dict(tile_n=96, use_2cta_instrs=True), "2CTA"),
         # SplitKV.
         ({**_DECODE, **_HD192, "requested_num_splits": 4}, dict(num_splits=4), None),
         ({**_DECODE, **_HD192, "requested_num_splits": 4}, dict(tile_n=128),

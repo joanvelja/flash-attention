@@ -227,7 +227,7 @@ class FlashAttentionForwardSm100:
         score_mod: cutlass.Constexpr | None = None,
         mask_mod: cutlass.Constexpr | None = None,
         has_aux_tensors: cutlass.Constexpr = False,
-        paged_kv_non_tma: bool = False,
+        kv_tiles_per_page: Optional[int] = None,
         is_varlen_q: bool = False,
         has_tile_count_semaphore: bool = False,
         seqlen_k_per_split: Optional[int] = None,
@@ -248,10 +248,11 @@ class FlashAttentionForwardSm100:
         if qk_blockscaled:
             assert head_dim in (64, 128) and head_dim_v in (None, 64, 128)
             assert not config.use_2cta_instrs
-            assert not (config.pack_gqa or is_varlen_q or paged_kv_non_tma or config.num_splits > 1)
+            assert not (config.pack_gqa or is_varlen_q or kv_tiles_per_page is not None or config.num_splits > 1)
             assert config.tile_m == 128 and config.tile_n == 128
             assert not config.use_s_ping_pong
-        self.use_tma_KV = not paged_kv_non_tma
+        self.kv_tiles_per_page = kv_tiles_per_page
+        self.use_tma_KV = kv_tiles_per_page != 0
         # self.dtype = dtype
         # padding head_dim to a multiple of 16 as k_block_size
         hdim_multiple_of = 16
@@ -1897,6 +1898,13 @@ class FlashAttentionForwardSm100:
         return
 
     @cute.jit
+    def tma_page_coord(self, mPageTable, batch_idx, n_block):
+        if const_expr(mPageTable is not None and self.use_tma_KV):
+            # Resolve in units of whole KV tiles so the offset indexes the tiled TMA view.
+            return resolve_paged_token(mPageTable[batch_idx, None], n_block, self.kv_tiles_per_page)
+        return None
+
+    @cute.jit
     def load(
         self,
         thr_mma_qk: cute.ThrMma,
@@ -2171,18 +2179,11 @@ class FlashAttentionForwardSm100:
                     )
                 if self.process_work_tile(block_info, seqlen, n_block_min, n_block_max):
                     n_block_first = n_block_max - 1 if n_block_max > 0 else 0
-                    page_idx = (
-                        resolve_paged_token(
-                            mPageTable[batch_idx, None], n_block_first * self.n_block_size, self.n_block_size
-                        )[0]
-                        if const_expr(mPageTable is not None and self.use_tma_KV)
-                        else None
-                    )
+                    page_coord = self.tma_page_coord(mPageTable, batch_idx, n_block_first)
                     if const_expr(not self.use_tma_KV):
                         paged_kv_manager.load_page_table(n_block_first)
                     if issue_kv_for_this_warp:
-                        load_K(block=n_block_max - 1, producer_state=kv_producer_state, page_idx=page_idx)  # K0
-                    # load_K(block=n_block_max - 1, producer_state=kv_producer_state, page_idx=page_idx, extra_tx_count=self.tma_copy_bytes["Q"])  # K0
+                        load_K(block=n_block_max - 1, producer_state=kv_producer_state, page_coord=page_coord)  # K0
                     if issue_q_for_this_warp:
                         load_Q(block=0, stage=0)
                     if issue_kv_for_this_warp:
@@ -2195,46 +2196,27 @@ class FlashAttentionForwardSm100:
                     q_producer_phase ^= 1
                     if const_expr(not self.use_s_ping_pong):
                         if issue_kv_for_this_warp:
-                            load_V(block=n_block_max - 1, producer_state=kv_producer_state, page_idx=page_idx)  # V0
+                            load_V(block=n_block_max - 1, producer_state=kv_producer_state, page_coord=page_coord)  # V0
                             kv_producer_state.advance()
                     for i in cutlass.range(n_block_max - 1 - n_block_min, unroll=1):
                         n_block = n_block_max - 2 - i
-                        page_idx = (
-                            resolve_paged_token(
-                                mPageTable[batch_idx, None], n_block * self.n_block_size, self.n_block_size
-                            )[0]
-                            if const_expr(mPageTable is not None and self.use_tma_KV)
-                            else None
-                        )
+                        page_coord = self.tma_page_coord(mPageTable, batch_idx, n_block)
                         if const_expr(not self.use_tma_KV):
                             paged_kv_manager.load_page_table(n_block)
-                    # if cute.arch.thread_idx()[0] % 32 == 0: cute.printf("n_block = {}, page_idx = {}", n_block, page_idx)
                         if issue_kv_for_this_warp:
-                            load_K(block=n_block, producer_state=kv_producer_state, page_idx=page_idx)  # Ki
+                            load_K(block=n_block, producer_state=kv_producer_state, page_coord=page_coord)  # Ki
                             kv_producer_state.advance()
                             if const_expr(self.use_s_ping_pong):
                                 # V lags K by one block to match the MMA order QK(i+1) -> PV(i)
-                                page_idx_v = (
-                                    resolve_paged_token(
-                                        mPageTable[batch_idx, None], (n_block + 1) * self.n_block_size, self.n_block_size
-                                    )[0]
-                                    if const_expr(mPageTable is not None and self.use_tma_KV)
-                                    else None
-                                )
-                                load_V(block=n_block + 1, producer_state=kv_producer_state, page_idx=page_idx_v)  # V(i-1)
+                                page_coord_v = self.tma_page_coord(mPageTable, batch_idx, n_block + 1)
+                                load_V(block=n_block + 1, producer_state=kv_producer_state, page_coord=page_coord_v)  # V(i-1)
                             else:
-                                load_V(block=n_block, producer_state=kv_producer_state, page_idx=page_idx)  # Vi
+                                load_V(block=n_block, producer_state=kv_producer_state, page_coord=page_coord)  # Vi
                             kv_producer_state.advance()
                     if const_expr(self.use_s_ping_pong):
                         if issue_kv_for_this_warp:
-                            page_idx_v = (
-                                resolve_paged_token(
-                                    mPageTable[batch_idx, None], n_block_min * self.n_block_size, self.n_block_size
-                                )[0]
-                                if const_expr(mPageTable is not None and self.use_tma_KV)
-                                else None
-                            )
-                            load_V(block=n_block_min, producer_state=kv_producer_state, page_idx=page_idx_v)  # V_last
+                            page_coord_v = self.tma_page_coord(mPageTable, batch_idx, n_block_min)
+                            load_V(block=n_block_min, producer_state=kv_producer_state, page_coord=page_coord_v)  # V_last
                             kv_producer_state.advance()
 
             else:
@@ -4259,7 +4241,7 @@ class FlashAttentionForwardSm100:
         pipeline_kv: pipeline.PipelineAsync,
         producer_state: pipeline.PipelineState,
         K_or_V: Literal["K", "V", "V_bf16"],
-        page_idx: Optional[Int32] = None,
+        page_coord: Optional[tuple[Int32, Int32]] = None,
         extra_tx_count: Optional[Int32] = None,
         tma_desc_ptr: Optional[cute.Pointer] = None,
         tma_atom_SF: cute.CopyAtom | None = None,
@@ -4287,8 +4269,11 @@ class FlashAttentionForwardSm100:
             if const_expr(self.uneven_kv_smem):
                 # Since this is the producer_state, the phase starts at 1, so we have to invert it
                 tXsX_cur = self.offset_kv_smem(tXsX_cur, stage, phase ^ 1)
-            # Currently we assume that page_size == n_block_size so we index into tXgX with block = 0
-            tXgX_cur = tXgX[None, block] if const_expr(page_idx is None) else tXgX[None, 0, page_idx]
+            if const_expr(page_coord is None):
+                tXgX_cur = tXgX[None, block]
+            else:
+                page, sub = page_coord
+                tXgX_cur = tXgX[None, sub, page]
             desc_kwargs = {"tma_desc_ptr": tma_desc_ptr} if const_expr(tma_desc_ptr is not None) else {}
             cute.copy(
                 tma_atom, tXgX_cur, tXsX_cur,
@@ -4350,7 +4335,7 @@ class FlashAttentionForwardSm100:
         )
 
     @cute.jit
-    def load_V_causal(self, load_V_fp8, load_V_bf16, n_block_min_bf16, block, producer_state, page_idx=None):
+    def load_V_causal(self, load_V_fp8, load_V_bf16, n_block_min_bf16, block, producer_state, page_coord=None):
         """Load the original V for the BF16 band (block >= n_block_min_bf16), else MXFP8 V.
 
         An entirely masked tile's block is negative; its TMA is zero-filled.
@@ -4358,7 +4343,7 @@ class FlashAttentionForwardSm100:
         if block >= n_block_min_bf16:
             load_V_bf16(block=block, producer_state=producer_state)
         else:
-            load_V_fp8(block=block, producer_state=producer_state, page_idx=page_idx)
+            load_V_fp8(block=block, producer_state=producer_state, page_coord=page_coord)
 
     @cute.jit
     def gemm_pv(

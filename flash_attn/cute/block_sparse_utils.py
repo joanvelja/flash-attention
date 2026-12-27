@@ -653,17 +653,17 @@ def load_block_list_sm100(
 
         # SM100 doesn't use producer_acquire for pipeline_kv in load path
         # The pipeline barriers are handled inside load_KV
-        load_K(block=n_block_first, producer_state=kv_producer_state, page_idx=None)
+        load_K(block=n_block_first, producer_state=kv_producer_state)
         kv_producer_state.advance()
-        load_V(block=n_block_first, producer_state=kv_producer_state, page_idx=None)
+        load_V(block=n_block_first, producer_state=kv_producer_state)
         kv_producer_state.advance()
 
         # Remaining blocks
         for offset in cutlass.range(1, physical_block_count):
             n_block = physical_n_block(block_end - 1 - offset)
-            load_K(block=n_block, producer_state=kv_producer_state, page_idx=None)
+            load_K(block=n_block, producer_state=kv_producer_state)
             kv_producer_state.advance()
-            load_V(block=n_block, producer_state=kv_producer_state, page_idx=None)
+            load_V(block=n_block, producer_state=kv_producer_state)
             kv_producer_state.advance()
 
     return kv_producer_state

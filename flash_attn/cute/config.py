@@ -720,11 +720,19 @@ def select_mxfp8_pv_registers(inputs: FwdHeuristicInputs, *, q_stage: int) -> Sm
     return Sm100Registers(softmax, correction, 512 - softmax * 2 - correction)
 
 
+def sm100_kv_tiles_per_page(page_size: int | None, tile_n: int) -> int | None:
+    """Standard SM100 forward. None for dense KV, zero for gathers, otherwise TMA tiles per page."""
+    if page_size is None:
+        return None
+    tiles, tail = divmod(page_size, tile_n)
+    return tiles if tail == 0 else 0
+
+
 def select_sm100_registers(
     inputs: FwdHeuristicInputs, *, tile_n: int, q_stage: int, use_2cta_instrs: bool
 ) -> Sm100Registers:
     head_dim_padded = inputs.head_dim_padded
-    paged_kv_non_tma = inputs.page_size not in (None, tile_n)
+    paged_kv_non_tma = sm100_kv_tiles_per_page(inputs.page_size, tile_n) == 0
     key = (
         use_2cta_instrs,
         inputs.causal,
@@ -1086,7 +1094,7 @@ def is_2cta_eligible(
         and not inputs.has_seqused_q
         and not inputs.use_block_sparsity
         # Only the TMA loader partitions K/V across the two CTAs.
-        and (inputs.page_size is None or inputs.page_size == tile_n == 128)
+        and sm100_kv_tiles_per_page(inputs.page_size, tile_n) != 0
         and (inputs.packed_max_seqlen_q > q_stage * tile_m or hd256_decode_2cta)
         and (tile_m % inputs.qhead_per_kvhead == 0 or not inputs.pack_gqa)
         and (
@@ -2638,7 +2646,7 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         if inputs.head_dim != inputs.head_dim_v and config.tile_n != 64:
             raise ValueError("Diff-head SplitKV requires tile_n=64")
 
-    paged_kv_non_tma = inputs.page_size not in (None, config.tile_n)
+    paged_kv_non_tma = sm100_kv_tiles_per_page(inputs.page_size, config.tile_n) == 0
     if paged_kv_non_tma and (inputs.head_dim % 16 != 0 or inputs.head_dim_v % 16 != 0):
         raise ValueError("Non-TMA paged KV requires head dimensions divisible by 16")
     if config.use_clc_scheduler and not can_use_clc(

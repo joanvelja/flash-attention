@@ -624,9 +624,17 @@ def test_flash_attn_backward_value_dim(d, dv, nheads_kv, varlen, dtype):
     torch.cuda.get_device_capability()[0] not in [10, 11] or USE_FAKE_TENSOR,
     reason="SM100/SM110 runtime paged-KV tail-loading test",
 )
-def test_flash_attn_paged_non_tma_partial_loader_tile():
+@pytest.mark.parametrize(
+    "seqlen_q,seqlen_k,page_size,head_dim,tile_n",
+    [
+        (65, 257, 16, 64, 192),   # gather across multiple pages
+        (512, 193, 128, 128, 64),  # two TMA tiles per page, last tile has one row
+        (512, 641, 384, 128, 128),  # three TMA tiles per page
+    ],
+)
+def test_flash_attn_paged_partial_loader_tile(seqlen_q, seqlen_k, page_size, head_dim, tile_n):
     torch.manual_seed(0)
-    seqlen_q, seqlen_k, page_size, num_heads, head_dim = 65, 257, 16, 4, 64
+    num_heads = 4
     pages_per_sequence = math.ceil(seqlen_k / page_size)
     num_pages = pages_per_sequence + 3
     page_ids = torch.randperm(num_pages, device="cuda")[:pages_per_sequence]
@@ -641,7 +649,7 @@ def test_flash_attn_paged_non_tma_partial_loader_tile():
         v,
         seqused_k=torch.tensor([seqlen_k], device="cuda", dtype=torch.int32),
         page_table=page_table,
-        tile_mn=(128, 192),
+        tile_mn=(128, tile_n),
     )[0]
     k_ref = k[page_ids].reshape(-1, num_heads, head_dim)[:seqlen_k]
     v_ref = v[page_ids].reshape(-1, num_heads, head_dim)[:seqlen_k]
@@ -3960,7 +3968,7 @@ def test_flash_attn_paged_hd256_sm100_tma(seqlen_q, num_splits):
     """TMA paged KV in the SM100 hd256 forward.
 
     Verifies paged KV (page_table + TMA) matches the non-paged varlen reference
-    and is deterministic across runs. page_size must equal tile_n=128.
+    and is deterministic across runs. Each page here holds one 128-token tile.
     """
     if not IS_SM100:
         pytest.skip("SM100-specific paged hd256 test")
