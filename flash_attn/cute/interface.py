@@ -2968,7 +2968,9 @@ def _flash_attn_bwd(
 
     if split_hd512:
         from flash_attn.cute.flash_bwd_hd512_sm100 import FlashAttentionBackwardHd512Sm100
+        from flash_attn.cute.hd512_dkv_schedule import DkvSchedule
 
+        dkv_schedule = DkvSchedule.from_env()
         workspace = None
         if any(t is not None for t in (cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)):
             # Both launches use the same slots in stream order. Two stationary
@@ -2982,13 +2984,15 @@ def _flash_attn_bwd(
             get_broadcast_dims(dq),
             get_broadcast_dims(dk),
             get_broadcast_dims(dv),
+            dkv_schedule,
         )
         compiled = _flash_attn_bwd.compile_cache.get(compile_key)
         tensors = (q, k, v, dout, lse_log2, dpsum, dq, dk, dv)
         lengths = (cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)
         if compiled is None:
             op = FlashAttentionBackwardHd512Sm100(
-                tile_m, qhead_per_kvhead, causal, score_mod, score_mod_bwd, mask_mod, bwd_prefix_idx
+                tile_m, qhead_per_kvhead, causal, score_mod, score_mod_bwd, mask_mod, bwd_prefix_idx,
+                dkv_schedule=dkv_schedule,
             )
             # As in the hd512 forward, -O2 reduces register pressure in the dKV mainloop.
             compiled = cute.compile(

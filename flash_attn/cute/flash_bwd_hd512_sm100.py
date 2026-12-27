@@ -35,6 +35,7 @@ from flash_attn.cute.blackwell_helpers import gemm_ptx_w_idx
 from flash_attn.cute.compat import SmemAllocator, TmemAllocator
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 from flash_attn.cute.flash_fwd_decode_sm100 import mask_mod_keep
+from flash_attn.cute.hd512_dkv_schedule import DkvSchedule, interleaved_owner
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.softmax import apply_score_mod_bwd_inner, apply_score_mod_inner
 from flash_attn.cute.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
@@ -53,10 +54,21 @@ class FlashAttentionBackwardHd512Sm100:
     CONSUMER_REGS = 232
     CONTROL_REGS = 40
 
-    def __init__(self, tile_n, ratio, causal, score_mod, score_mod_bwd, mask_mod, prefix_idx):
+    def __init__(
+        self,
+        tile_n,
+        ratio,
+        causal,
+        score_mod,
+        score_mod_bwd,
+        mask_mod,
+        prefix_idx,
+        dkv_schedule: DkvSchedule = DkvSchedule(),
+    ):
         assert 2 * self.CONSUMER_REGS + self.CONTROL_REGS <= 504
         self.n = tile_n
         self.ratio = ratio
+        self.dkv_schedule = dkv_schedule
         self.causal = causal
         self.score_mod = score_mod
         self.score_mod_bwd = score_mod_bwd
@@ -307,9 +319,17 @@ class FlashAttentionBackwardHd512Sm100:
         aux,
     ):
         x, head, _ = cute.arch.block_idx()
+        tile = x // 2
+        if const_expr(not dq and self.dkv_schedule.interleaved):
+            # Permute whole CTA pairs. Keep grid.y bounded by Hkv even with >65535
+            # tiles and leave physical descriptor slots untouched. Widen before
+            # flattening, since the total grid can exceed either dimension.
+            gx, gy, _ = cute.arch.grid_dim()
+            tile64, head64 = interleaved_owner(Int64(tile), Int64(head), Int64(gx // 2), Int64(gy))
+            tile, head = Int32(tile64), Int32(head64)
         cu = cu_q if const_expr(dq) else cu_k
         length = len_q if const_expr(dq) else len_k
-        batch, block = self._tile(x // 2, length, cu)
+        batch, block = self._tile(tile, length, cu)
         seq = SeqlenInfoQK.create(batch, len_q, len_k, cu_q, cu_k, used_q, used_k, tile_m=self.n)
         size = seq.seqlen_q if const_expr(dq) else seq.seqlen_k
         other_size = seq.seqlen_k if const_expr(dq) else seq.seqlen_q
@@ -1017,8 +1037,9 @@ class FlashAttentionBackwardHd512Sm100:
                                     owner_mbars + i,
                                 )
                         for t in cutlass.range(steps, unroll=1):
-                            hq = head * self.ratio + t // count
-                            sb_idx = first + t % count
+                            hq, sb_idx = self.dkv_schedule.query_tile(
+                                head, self.ratio, first, count, t
+                            )
                             for i in cutlass.range_constexpr(2):
                                 ring_prod = self._load_product(
                                     False,
@@ -1268,8 +1289,8 @@ class FlashAttentionBackwardHd512Sm100:
                     lo_bank = self._bank(tmp + wg * w_quarter, w_quarter)
                     hi_bank = self._bank(tmp + w_half + wg * w_quarter, w_quarter)
                     for t in cutlass.range(steps, unroll=1):
-                        hq = head * self.ratio + t // count
-                        sb_idx = first + t % count
+                        # Barrier phases follow t even when the Q blocks run backwards.
+                        hq, sb_idx = self.dkv_schedule.query_tile(head, self.ratio, first, count, t)
                         streamed = sb_idx * self.n
                         if tid < self.n:
                             q_safe = cutlass.min(streamed + tid, seq.seqlen_q - 1)
