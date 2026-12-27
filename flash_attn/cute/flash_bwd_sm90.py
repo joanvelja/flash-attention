@@ -810,7 +810,9 @@ class FlashAttentionBackwardSm90:
             block=[self.num_threads, 1, 1],
             stream=stream,
             min_blocks_per_mp=1,
-            use_pdl=True,
+            # Ragged TMA writes descriptors before the first dependency wait.
+            # Let any preceding workspace fill finish before those writes.
+            use_pdl=not (self.ragged_kv_tma or self.ragged_q_tma),
         )
 
     @cute.kernel
