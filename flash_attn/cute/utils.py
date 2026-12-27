@@ -161,8 +161,8 @@ def _get_bwd_pack_gqa_override() -> Optional[int]:
 
 @cache
 def _get_bwd_head_loop_override() -> Optional[bool]:
-    """FLASH_ATTENTION_BWD_HEAD_LOOP=0/1 forces the SM100 hdim 256 backward head loop (one tile
-    per KV head over its query-head groups) off / on; unset or "auto" leaves it to the chooser."""
+    """FLASH_ATTENTION_BWD_HEAD_LOOP=0/1 forces the SM100 hdim 256 head loop off / on.
+    On SM90 hdim 512 GQA, only 1 opts into the single-writer dKV head loop."""
     value = _env_choice("FLASH_ATTENTION_BWD_HEAD_LOOP", (0, 1))
     return None if value is None else value == 1
 
