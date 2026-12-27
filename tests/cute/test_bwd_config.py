@@ -483,6 +483,9 @@ def test_fold_LSE_dPsum_is_off_outside_its_scope(changes):
             "head_dim=256 needs tile_n=64",
         ),
         (make_inputs(**_GQA8, device_arch=90), {"pack_factor": 8}, "SM100 options"),
+        (make_inputs(**_GQA8, device_arch=90), {"head_loop": True}, "SM90 backward head_loop"),
+        (make_inputs(device_arch=90, head_dim=512, head_dim_v=512), {"head_loop": True}, "GQA"),
+        (make_inputs(**_GQA8, device_arch=120), {"head_loop": True}, "SM120 backward"),
         (make_inputs(**_GQA8, device_arch=120), {"pack_factor": 8}, "SM100 options"),
         *(
             (make_inputs(**changes), {"fold_LSE_dPsum": True}, "fold_LSE_dPsum needs")
@@ -927,6 +930,11 @@ def test_sm90_hd512_split(g, deterministic):
     assert (config.tile_m, config.tile_n, config.num_threads) == (64, 32, 384)
     assert (config.num_stages_Q, config.num_stages_dO, config.num_stages_PdS) == (1, 1, 2)
     assert sm90_bwd_smem_bytes(config, 512, 512) == 209 * 1024
+    assert not config.head_loop
+    assert select_bwd_config(inputs._replace(requested_head_loop=False)) == config
+    grouped = select_bwd_config(inputs._replace(requested_head_loop=True))
+    assert grouped == replace(config, head_loop=g > 1)
+    validate_bwd_config(grouped, inputs)  # Explicit configs are independent of env overrides.
     for change in (dict(tile_n=64), dict(num_stages_PdS=1), dict(dKV_swapAB=False)):
         with pytest.raises(ValueError, match="split backward"):
             validate_bwd_config(replace(config, **change), inputs)
