@@ -342,6 +342,9 @@ def test_explicit_dynamic_varlen_config_validation(changes, match):
         # Diff-head SplitKV reselects: tile_n=64 for long KV, no split for short KV.
         ({**_DECODE, **_HD192, "requested_num_splits": 4}, 128, 64),
         ({**_DECODE, **_HD192, "requested_num_splits": 4, "max_seqlen_k": 1024}, 1, 128),
+        # Reselecting a single split no longer needs a narrower tile for partial outputs.
+        ({**_HD192, "page_size": 128, "max_seqlen_k": 8192, "total_k": 16384,
+          "requested_num_splits": 2}, 1, 128),
         ({**_DECODE, "head_dim": 128, "head_dim_v": 192, "requested_num_splits": 4,
           "max_seqlen_k": 1024}, 1, 128),
         # Fixed KV extents impose a minimum split count, not an exact count.
@@ -396,6 +399,7 @@ def test_split_selection(changes, expected_splits, expected_tile_n):
          dict(use_clc_scheduler=True, is_static_persistent=False), "CLC"),
         ({"max_seqlen_q": 1, "has_mask_mod": True, **_HD128},
          dict(use_s_ping_pong=True), "S ping-pong"),
+        ({**_HD192, "page_size": 128}, dict(tile_n=64, use_2cta_instrs=True), "2CTA"),
         # SplitKV.
         ({**_DECODE, **_HD192, "requested_num_splits": 4}, dict(num_splits=4), None),
         ({**_DECODE, **_HD192, "requested_num_splits": 4}, dict(tile_n=128),
