@@ -3043,7 +3043,6 @@ def _flash_attn_bwd(
         n_ctas = (total_k // tile_n + batch_size) * num_head
         bwd_tensormap_workspace = torch.empty((n_ctas, n_desc, 16), dtype=torch.int64, device=device)
         if split_sm90:
-            # The launches can overlap under PDL. The M and N grids need disjoint slots.
             q_ctas = (total_q // tile_m + batch_size) * num_head
             dq_tensormap_workspace = torch.empty((q_ctas, n_desc, 16), dtype=torch.int64, device=device)
     elif arch // 10 in [10, 11] and (ragged_q or ragged_kv):

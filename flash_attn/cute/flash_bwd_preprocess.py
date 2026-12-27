@@ -349,11 +349,8 @@ class FlashAttentionBackwardPreprocess:
         # Thread index, block index
         tidx, _, _ = cute.arch.thread_idx()
 
-        # This kernel is launched with use_pdl=True, so the GPU may start executing it in
-        # "prologue" mode while the previous stream kernel is still running. We must wait
-        # before touching any upstream GMEM outputs: the varlen scheduler reads its
-        # blocks-to-batch table, and a partially-written dout silently corrupts
-        # dpsum = sum(O * dO) and propagates to dQ/dK via dS = P * (dP - dpsum).
+        # Varlen scheduling reads sequence lengths and optional tile counts.
+        # A stale boundary can leave a valid query row without a tile.
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
