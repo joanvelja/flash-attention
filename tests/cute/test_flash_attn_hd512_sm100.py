@@ -1064,6 +1064,41 @@ def test_hd512_backward_dense(dtype, heads, sq, sk, mode):
 
 
 @_requires_hd512_backward
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_backward_dkv_traversal(monkeypatch):
+    # Six K tiles wrap both dQ score banks. The last three dKV tiles start at
+    # Q blocks 1, 2 and 3, with a one-row tail and three query heads per KV head.
+    torch.manual_seed(821)
+    q = torch.randn(2, 385, 6, 512, device="cuda", dtype=torch.float16)
+    k = torch.randn(2, 641, 2, 512, device="cuda", dtype=torch.float16)
+    v = torch.randn_like(k)
+    schedules = [
+        ("head_asc", "per_head"),
+        ("head_desc", "per_head"),
+        ("tile_asc", "per_head"),
+        ("tile_desc", "per_head"),
+        ("tile_desc", "interleaved"),
+    ]
+
+    # Every order computes the same mathematical gradients. Check the real
+    # cache lookups too, so silently reusing the first kernel cannot pass.
+    cache = fa_interface._flash_attn_bwd.compile_cache
+    get = cache.get
+    keys = set()
+
+    def record(key):
+        keys.add(key)
+        return get(key)
+
+    monkeypatch.setattr(cache, "get", record)
+    for order, grid in schedules:
+        monkeypatch.setenv("FLASH_ATTENTION_SM100_HD512_DKV_ORDER", order)
+        monkeypatch.setenv("FLASH_ATTENTION_SM100_HD512_DKV_GRID", grid)
+        _check_backward(q, k, v, causal=True, deterministic=True)
+    assert len(keys) == len(schedules)
+
+
+@_requires_hd512_backward
 @pytest.mark.parametrize("mode", ["softcap", "score_mod", "sink_dlse"])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_hd512_backward_logits(mode):
@@ -1118,9 +1153,16 @@ def test_hd512_backward_score_aux(sq):
 
 
 @_requires_hd512_backward
-@pytest.mark.parametrize("packed", [False, True], ids=["seqused", "cu_seqused"])
+@pytest.mark.parametrize(
+    "packed,interleaved",
+    [(False, False), (True, False), (True, True)],
+    ids=["seqused", "cu_seqused", "cu_seqused_interleaved"],
+)
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
-def test_hd512_backward_nan_tails(packed):
+def test_hd512_backward_nan_tails(packed, interleaved, monkeypatch):
+    if interleaved:
+        monkeypatch.setenv("FLASH_ATTENTION_SM100_HD512_DKV_ORDER", "tile_desc")
+        monkeypatch.setenv("FLASH_ATTENTION_SM100_HD512_DKV_GRID", "interleaved")
     torch.manual_seed(321)
     lens_q, lens_k = [37, 193, 129], [141, 126, 257]
     caps_q, caps_k = [47, 207, 160], [152, 159, 285]
