@@ -136,6 +136,20 @@ def _get_max_splitkv_partial_bytes_override(default: int) -> Optional[int]:
     )
 
 
+def _get_sm90_hd512_bwd_overrides() -> tuple[bool, bool]:
+    """Read the independent score-owner and dK operand experiments per D512 call."""
+
+    def enabled(name: str) -> bool:
+        value = os.getenv(name, "0")
+        if value not in ("0", "1"):
+            raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+        return value == "1"
+
+    return enabled("FLASH_ATTENTION_SM90_HD512_SINGLE_WG_SDP"), enabled(
+        "FLASH_ATTENTION_SM90_HD512_Q_IN_REGS"
+    )
+
+
 # The backward env knobs below are read once per process (the backward builds its selection
 # inputs on every call); code that changes one at runtime calls its cache_clear().
 

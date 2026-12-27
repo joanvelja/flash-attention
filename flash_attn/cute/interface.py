@@ -2420,6 +2420,11 @@ def _get_bwd_inputs(
     sizes and spt.
     """
     block_size = block_sparse_tensors.block_size if block_sparse_tensors is not None else None
+    single_wg_sdp, Q_in_regs = (
+        utils._get_sm90_hd512_bwd_overrides()
+        if arch // 10 == 9 and fields["head_dim"] == fields["head_dim_v"] == 512
+        else (False, False)
+    )
     inputs = BwdHeuristicInputs(
         **fields,
         device_arch=arch,
@@ -2431,6 +2436,8 @@ def _get_bwd_inputs(
         requested_tile_n=utils._get_bwd_tile_n_override(),
         requested_pack_gqa=utils._get_bwd_pack_gqa_override(),
         requested_head_loop=utils._get_bwd_head_loop_override(),
+        requested_single_wg_sdp=single_wg_sdp,
+        requested_Q_in_regs=Q_in_regs,
         disable_2cta=utils._get_disable_2cta_default(),
     )
     if bwd_selection_reads_num_sms(inputs):
@@ -3143,6 +3150,7 @@ def _flash_attn_bwd(
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 dQ_single_wg=config.dQ_single_wg,
+                single_wg_sdp=config.single_wg_sdp,
                 prefix_idx=bwd_prefix_idx,
                 prescale_scores=prescale_scores,
                 spt=config.spt,
@@ -3151,7 +3159,10 @@ def _flash_attn_bwd(
             fa_bwd_obj = (
                 FlashAttentionBackwardSm90Split(
                     sm90_kernel(split_mode="dq"),
-                    sm90_kernel(split_mode="dkv", head_loop=bwd_head_loop),
+                    sm90_kernel(
+                        split_mode="dkv", head_loop=bwd_head_loop, Q_in_regs=config.Q_in_regs,
+                        registers=config.sm90_dkv_registers,
+                    ),
                 )
                 if split_sm90 else sm90_kernel()
             )
