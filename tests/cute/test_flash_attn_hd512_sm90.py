@@ -1,5 +1,6 @@
 """Hopper D512. Compare both PV halves and the shared normalization to FP32."""
 
+import itertools
 import math
 import os
 
@@ -10,7 +11,7 @@ import torch
 
 from flash_attn.cute import flash_attn_func, flash_attn_varlen_func, interface, utils
 from flash_attn.cute.block_sparsity import BlockSparseTensorsTorch
-from flash_attn.cute.config import FwdHeuristicInputs, select_fwd_config
+from flash_attn.cute.config import BwdConfig, FwdHeuristicInputs, select_fwd_config
 from flash_attn.cute.interface import _flash_attn_bwd
 from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
 
@@ -400,6 +401,92 @@ def test_backward_head_loop(dtype, g, mode, grouped_dkv):
     _check_backward(dtype, g, mode)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@maybe_fake_tensor_mode(FAKE)
+def test_backward_score_ownership(dtype, monkeypatch):
+    # Keep one shape across the eight calls. Correct gradients alone would
+    # also pass if a switch accidentally reused the baseline compilation.
+    cache = _flash_attn_bwd.compile_cache
+    get = cache.get
+    keys = set()
+
+    def record(key):
+        cfg = next(x for x in key if isinstance(x, BwdConfig))
+        assert (cfg.single_wg_sdp, cfg.Q_in_regs, cfg.head_loop) == (single, q_regs, grouped)
+        keys.add(key)
+        return get(key)
+
+    monkeypatch.setattr(cache, "get", record)
+    try:
+        for single, q_regs, grouped in itertools.product((False, True), repeat=3):
+            monkeypatch.setenv("FLASH_ATTENTION_SM90_HD512_SINGLE_WG_SDP", str(int(single)))
+            monkeypatch.setenv("FLASH_ATTENTION_SM90_HD512_Q_IN_REGS", str(int(q_regs)))
+            monkeypatch.setenv("FLASH_ATTENTION_BWD_HEAD_LOOP", str(int(grouped)))
+            utils._get_bwd_head_loop_override.cache_clear()
+            # Odd head ratio, three Q tiles, six KV tiles and deterministic repeats.
+            _check_backward(dtype, 3, "causal")
+    finally:
+        utils._get_bwd_head_loop_override.cache_clear()
+    assert len(keys) == 8
+
+
+@pytest.fixture
+def shared_scores_and_register_q(monkeypatch):
+    monkeypatch.setenv("FLASH_ATTENTION_SM90_HD512_SINGLE_WG_SDP", "1")
+    monkeypatch.setenv("FLASH_ATTENTION_SM90_HD512_Q_IN_REGS", "1")
+
+
+@pytest.mark.parametrize("g,mode", [(1, "plain"), (2, "local"), (7, "softcap")])
+@maybe_fake_tensor_mode(FAKE)
+def test_backward_score_ownership_features(g, mode, shared_scores_and_register_q):
+    _check_backward(torch.bfloat16, g, mode)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@maybe_fake_tensor_mode(FAKE)
+def test_backward_score_ownership_head_slice(dtype, shared_scores_and_register_q, grouped_dkv):
+    # A noncompact ring-attention view, with one-row tails on both axes. At
+    # scale one, errors in the saved normalization can dominate the gradients.
+    torch.manual_seed(7)
+    m, n = 129, 257
+
+    def normalized(rows, heads):
+        x = torch.randn(rows, heads, 512, device="cuda", dtype=dtype).float()
+        return (x * x.square().mean(-1, keepdim=True).rsqrt()).to(dtype)
+
+    parent, k = normalized(m, 8), normalized(n, 1)
+    v = torch.randn_like(k)
+    out_parent, dq_parent = (torch.full_like(parent, torch.nan) for _ in range(2))
+    q, dout, out, dq = (
+        x[:, 2:6] for x in (parent, torch.randn_like(parent), out_parent, dq_parent)
+    )
+    kwargs = dict(
+        cu_seqlens_q=torch.tensor([0, m], device="cuda", dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, n], device="cuda", dtype=torch.int32),
+        max_seqlen_q=m,
+        max_seqlen_k=n,
+        causal=True,
+        softmax_scale=1.0,
+    )
+    actual, lse, *_ = interface._flash_attn_fwd(q, k, v, out=out, return_lse=True, **kwargs)
+    grads = _flash_attn_bwd(q, k, v, out, dout, lse, dq=dq, **kwargs)
+    if is_fake_mode():
+        return
+    assert actual.data_ptr() == out.data_ptr() and grads[0].data_ptr() == dq.data_ptr()
+    for buf in (out_parent, dq_parent):
+        assert buf[:, :2].isnan().all() and buf[:, 6:].isnan().all()
+    qr, kr, vr = (x.double().requires_grad_() for x in (q, k, v))
+    scores = qr.transpose(0, 1) @ kr.permute(1, 2, 0)
+    i, j = torch.arange(m, device="cuda"), torch.arange(n, device="cuda")
+    scores = scores.masked_fill(j[None, :] > i[:, None] + n - m, -torch.inf)
+    ref = (scores.softmax(-1) @ vr.transpose(0, 1)).transpose(0, 1)
+    torch.testing.assert_close(actual.double(), ref, atol=3e-2, rtol=0)
+    torch.testing.assert_close(lse.double(), scores.logsumexp(-1), atol=3e-2, rtol=0)
+    expected = torch.autograd.grad(ref, (qr, kr, vr), dout.double())
+    for got, want in zip(grads, expected, strict=True):
+        assert (got.double() - want).norm() <= 1e-2 * want.norm()
+
+
 def _check_backward(dtype, g, mode):
     q, k, v = _inputs(dtype, g, m=131, n=161, kv_heads=4 if g == 8 else 1)
     leaves = [x.requires_grad_() for x in (q, k, v)]
@@ -442,6 +529,11 @@ def test_backward_ragged(dtype, layout, g):
 @maybe_fake_tensor_mode(FAKE)
 def test_backward_ragged_head_loop(layout, g, grouped_dkv):
     _check_backward_ragged(torch.bfloat16, layout, g)
+
+
+@maybe_fake_tensor_mode(FAKE)
+def test_backward_score_ownership_ragged(shared_scores_and_register_q, grouped_dkv):
+    _check_backward_ragged(torch.bfloat16, "both", 3)
 
 
 def _check_backward_ragged(dtype, layout, g):
@@ -594,6 +686,11 @@ def test_packed_indexed_modifiers():
 
 @maybe_fake_tensor_mode(FAKE)
 def test_backward_head_loop_indexed_modifiers(grouped_dkv):
+    _check_packed_indexed_modifiers(kv_heads=2)
+
+
+@maybe_fake_tensor_mode(FAKE)
+def test_backward_score_ownership_indexed_modifiers(shared_scores_and_register_q, grouped_dkv):
     _check_packed_indexed_modifiers(kv_heads=2)
 
 

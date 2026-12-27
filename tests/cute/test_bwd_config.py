@@ -942,6 +942,56 @@ def test_sm90_hd512_split(g, deterministic):
         select_bwd_config(inputs._replace(use_block_sparsity=True))
 
 
+@pytest.mark.parametrize("g", [1, 3, 7, 16])
+def test_sm90_hd512_score_choices(g):
+    inputs = make_inputs(
+        device_arch=90,
+        head_dim=512,
+        head_dim_v=512,
+        num_heads=2 * g,
+        num_heads_kv=2,
+        deterministic=True,
+        has_mask_mod=True,
+        has_score_mod=True,
+        has_score_mod_bwd=True,
+    )
+    base = select_bwd_config(inputs)
+    assert not base.single_wg_sdp and not base.Q_in_regs
+    for bad in (dict(single_wg_sdp=1), dict(Q_in_regs="0")):
+        with pytest.raises(ValueError, match="booleans"):
+            replace(base, **bad)
+    for single, q_regs, grouped in itertools.product((False, True), repeat=3):
+        cfg = select_bwd_config(
+            inputs._replace(
+                requested_single_wg_sdp=single,
+                requested_Q_in_regs=q_regs,
+                requested_head_loop=grouped,
+            )
+        )
+        assert cfg == replace(
+            base, single_wg_sdp=single, Q_in_regs=q_regs, head_loop=grouped and g > 1
+        )
+        validate_bwd_config(cfg, inputs)
+        assert cfg.registers == Sm90BwdRegisters(240, 240, 24)
+        assert cfg.sm90_dkv_registers == (
+            Sm90BwdRegisters(256, 224, 24) if single and q_regs else cfg.registers
+        )
+        assert sm90_bwd_smem_bytes(cfg, 512, 512) == sm90_bwd_smem_bytes(base, 512, 512)
+
+
+@pytest.mark.parametrize("arch,d", [(90, 128), (90, 256), (100, 128), (100, 512), (120, 128)])
+def test_sm90_hd512_score_choices_out_of_scope(arch, d):
+    inputs = make_inputs(device_arch=arch, head_dim=d, head_dim_v=d)
+    base = select_bwd_config(inputs)
+    assert (
+        select_bwd_config(inputs._replace(requested_single_wg_sdp=True, requested_Q_in_regs=True))
+        == base
+    )
+    for cfg in (replace(base, single_wg_sdp=True), replace(base, Q_in_regs=True)):
+        with pytest.raises(ValueError):
+            validate_bwd_config(cfg, inputs)
+
+
 @pytest.mark.parametrize("arch", [100, 103])
 @pytest.mark.parametrize("ratio", [1, 3, 8])
 def test_sm100_hd512_split(arch, ratio):
