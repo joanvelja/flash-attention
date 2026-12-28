@@ -3189,8 +3189,8 @@ def validate_mla_fwd_config(config: MlaFwdConfig, inputs: MlaFwdHeuristicInputs)
 class Sm90BwdRegisters:
     """Per-thread setmaxnreg targets for the SM90 backward warp-group roles.
 
-    MMA warp groups that compute dQ raise to ``mma``; with dQ_single_wg the other MMA warp
-    group raises to ``mma_no_dq``; the producer warp group lowers to ``producer``.
+    MMA warp groups raise to ``mma``, except that the second group uses ``mma_no_dq``
+    when only the first computes dQ or owns the score tile. The producer uses ``producer``.
     """
 
     mma: int
@@ -3229,8 +3229,9 @@ class BwdConfig:
     pack_gqa.py); the preprocess then writes LSE_log2 / dPsum / dQaccum per scratch head
     (num_heads / pack_factor) in packed row order and the postprocess reads them that way. A
     KV head's remaining qhead_per_kvhead / pack_factor sub-groups are separate tiles whose
-    dK / dV go through the fp32 accumulate + postprocess, or, with head_loop (hdim 256 or 512), the
-    passes of one tile per KV head that keeps K / V resident and dK / dV in TMEM.
+    dK / dV go through the fp32 accumulate + postprocess, or, with head_loop, the passes of
+    one tile per KV head that keeps K / V resident and accumulates dK / dV in registers
+    (SM90 hdim 512) or TMEM (SM100 hdim 256 or 512).
     fold_LSE_dPsum folds the LSE / dPsum subtractions into the S / dP MMAs (NOTE [hdim64 LSE /
     dPsum fold into the S / dP MMA] in flash_bwd_sm100.py).
     """
@@ -3257,6 +3258,13 @@ class BwdConfig:
     head_loop: bool
     fold_LSE_dPsum: bool
     registers: BwdRegisters
+    # One warp group produces S and dP in each SM90 D512 backward pass.
+    single_wg_sdp: bool = False
+
+    def __post_init__(self):
+        # Reject e.g. 1 before a cached config can alias True in Python.
+        if type(self.single_wg_sdp) is not bool:
+            raise ValueError("single_wg_sdp must be a boolean")
 
     @property
     def pack_gqa(self) -> bool:
@@ -3318,10 +3326,11 @@ class BwdHeuristicInputs(NamedTuple):
     # FLASH_ATTENTION_BWD_PACK_GQA: 0 leaves the query heads unpacked, 1 packs where the fold
     # is supported, 2 / 4 pack that many query heads per tile; None leaves it to the heuristic.
     requested_pack_gqa: int | None = None
-    # FLASH_ATTENTION_BWD_HEAD_LOOP=0/1: forces the hdim 256 head loop off / on; None leaves it
-    # to the heuristic.
+    # FLASH_ATTENTION_BWD_HEAD_LOOP=0/1: force the SM100 hdim 256 loop off / on,
+    # or opt into the SM90 hdim 512 dKV loop with 1.
     requested_head_loop: bool | None = None
     disable_2cta: bool = False
+    requested_single_wg_sdp: bool = False
 
     @property
     def device_capacity(self) -> int:
@@ -3895,10 +3904,11 @@ def select_sm100_bwd_registers(
 
 
 # Architecture-specific options at their neutral values, for architectures that do not
-# expose them: the SM90 MMA options, and the SM100 2CTA, query-head fold, and LSE / dPsum fold
+# expose them: the SM90 MMA options, and the SM100 2CTA, query-head pack, and LSE / dPsum fold
 # options. spt (SM90 and SM100) is always bwd_spt(inputs) there and False on SM120.
 _SM90_ONLY_NEUTRAL_FIELDS = dict(
     num_stages_PdS=1,
+    single_wg_sdp=False,
     SdP_swapAB=False,
     dKV_swapAB=False,
     dQ_swapAB=False,
@@ -3912,7 +3922,6 @@ _SM100_ONLY_NEUTRAL_FIELDS = dict(
     use_2cta_instrs=False,
     cluster_size=1,
     pack_factor=1,
-    head_loop=False,
     fold_LSE_dPsum=False,
 )
 # The SM100 kernel launches 16 warps: dQ reduce, 2x compute, MMA, load, relay, and empty.
@@ -3926,6 +3935,7 @@ def sm120_bwd_fields(inputs: BwdHeuristicInputs) -> dict:
     return {
         **_SM90_ONLY_NEUTRAL_FIELDS,
         **_SM100_ONLY_NEUTRAL_FIELDS,
+        "head_loop": False,
         "tile_m": 64,
         "tile_n": 64,
         "num_stages_Q": stages,
@@ -3967,6 +3977,11 @@ def _sm100_hd512_bwd_config(inputs: BwdHeuristicInputs, tile_m: int) -> BwdConfi
     )
 
 
+def can_use_sm90_bwd_head_loop(inputs: BwdHeuristicInputs) -> bool:
+    """Only the split dKV owner can group heads without also changing dQ ownership."""
+    return inputs.head_dim == inputs.head_dim_v == 512 and inputs.qhead_per_kvhead > 1
+
+
 @lru_cache(maxsize=1024)
 def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
     """Select one fully resolved backward config from host-visible metadata."""
@@ -3975,6 +3990,7 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
     fields = {**_SM90_ONLY_NEUTRAL_FIELDS, **_SM100_ONLY_NEUTRAL_FIELDS}
     match inputs.device_capacity:
         case 9:
+            split = inputs.head_dim == inputs.head_dim_v == 512
             fields.update(
                 select_sm90_bwd_tile(
                     inputs.head_dim,
@@ -3986,6 +4002,8 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                 num_threads=3 * 128,
                 V_in_regs=inputs.requested_V_in_regs,
                 spt=bwd_spt(inputs),
+                head_loop=inputs.requested_head_loop is True and can_use_sm90_bwd_head_loop(inputs),
+                single_wg_sdp=split and inputs.requested_single_wg_sdp,
             )
             if inputs.use_block_sparsity and inputs.sparse_block_size_kv is not None:
                 fields = fit_sm90_bwd_tile_to_block_sparsity(
@@ -4172,6 +4190,8 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
         for field, expected in required.items():
             if getattr(config, field) != expected:
                 raise ValueError(f"SM90 head_dim=512 split backward requires {field}={expected}")
+    elif config.single_wg_sdp:
+        raise ValueError("single_wg_sdp requires SM90 head_dim=512 split backward")
     elif config.num_stages_dO not in (1, Q_stage) or config.num_stages_PdS not in (1, Q_stage):
         raise ValueError(
             f"SM90 backward needs dO and PdS stages of 1 or num_stages_Q={Q_stage}, got "
@@ -4181,9 +4201,10 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
     tile_hdim = round_up(inputs.head_dim, hdim_multiple_of)
     tile_hdimv = round_up(inputs.head_dim_v, hdim_multiple_of)
     num_wg_dQ = 1 if config.dQ_single_wg else num_wg
+    num_wg_SdP = 1 if config.single_wg_sdp else num_wg
     # (GEMM, M, N, warp groups along M, warp groups, swapAB) as in _get_tiled_mma.
     gemms = [
-        ("SdP", config.tile_m, config.tile_n, config.AtomLayoutMSdP, num_wg, config.SdP_swapAB),
+        ("SdP", config.tile_m, config.tile_n, config.AtomLayoutMSdP, num_wg_SdP, config.SdP_swapAB),
         ("dK", config.tile_n, tile_hdim, config.AtomLayoutNdKV, num_wg, config.dKV_swapAB),
         ("dV", config.tile_n, tile_hdimv, config.AtomLayoutNdKV, num_wg, config.dKV_swapAB),
         ("dQ", config.tile_m, tile_hdim, config.AtomLayoutMdQ, num_wg_dQ, config.dQ_swapAB),
@@ -4253,6 +4274,8 @@ def validate_bwd_config(config: BwdConfig, inputs: BwdHeuristicInputs) -> None:
             f"SM{capacity} backward needs spt={bwd_spt(inputs)} (deterministic dQ lock order)"
         )
     if capacity == 9:
+        if config.head_loop and not can_use_sm90_bwd_head_loop(inputs):
+            raise ValueError("SM90 backward head_loop requires head_dim 512 and GQA")
         validate_sm90_bwd_mma(config, inputs)
     elif capacity == 12:
         mismatched = {

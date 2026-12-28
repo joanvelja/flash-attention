@@ -2431,6 +2431,11 @@ def _get_bwd_inputs(
         requested_tile_n=utils._get_bwd_tile_n_override(),
         requested_pack_gqa=utils._get_bwd_pack_gqa_override(),
         requested_head_loop=utils._get_bwd_head_loop_override(),
+        requested_single_wg_sdp=(
+            arch // 10 == 9
+            and fields["head_dim"] == fields["head_dim_v"] == 512
+            and utils._get_sm90_hd512_single_wg_sdp()
+        ),
         disable_2cta=utils._get_disable_2cta_default(),
     )
     if bwd_selection_reads_num_sms(inputs):
@@ -2721,7 +2726,7 @@ def _flash_attn_bwd(
         softmax_scale = 1.0 / math.sqrt(head_dim)
     qhead_per_kvhead = num_head // num_head_kv
     # NOTE [bwd pack_gqa] (pack_gqa.py): BwdConfig.pack_factor query heads of a KV head share
-    # the Q tile rows and, with BwdConfig.head_loop (hdim 256), one tile per KV head loops over
+    # the Q tile rows and, with BwdConfig.head_loop, one tile per KV head loops over
     # the remaining sub-groups in the CTA; the legacy pack_gqa argument stays ignored.
     bwd_pack_factor, bwd_head_loop = config.pack_factor, config.head_loop
     bwd_pack_gqa = bwd_pack_factor > 1
@@ -2788,9 +2793,8 @@ def _flash_attn_bwd(
     dpsum = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
     lse_log2 = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
 
-    # GQA (qhead_per_kvhead > 1) needs dK/dV accum+postprocess since multiple Q heads
-    # accumulate into the same dK/dV. SM90 varlen_k with qhead_per_kvhead==1 now uses
-    # ragged TMA tensors for direct store, so no longer needs accum+postprocess.
+    # Only multiple writers per KV tile need the FP32 dK/dV buffers and postprocess.
+    # A full head loop leaves one writer, including for ragged SM90 direct stores.
     dKV_postprocess = qhead_per_kvhead // bwd_pack_factor > 1 and not bwd_head_loop
     if dKV_postprocess:
         # Same rounding as the kernel's tile_hdimv and the postprocess (64 with dKV_swapAB on
@@ -3031,6 +3035,11 @@ def _flash_attn_bwd(
         return dq, dk, dv, dsink
 
     dsink = torch.empty_like(learnable_sink) if learnable_sink is not None else None
+    if split_sm90 and bwd_head_loop:
+        # All three gradients are direct stores. CuTe specializes zero strides,
+        # including singleton dimensions in caller-provided gradient views.
+        compile_key += (get_broadcast_dims(dq), get_broadcast_dims(dk), get_broadcast_dims(dv))
+
     # Bound ragged TMA loads with per-CTA descriptors: K/V and Q/dO on SM90 and SM100.
     # Each participating load atom needs one 128-byte slot per physical CTA.
     ragged_q = cu_seqlens_q is not None or seqused_q is not None
@@ -3040,7 +3049,7 @@ def _flash_attn_bwd(
     if arch // 10 == 9 and (ragged_q or ragged_kv):
         n_desc = 2 * (int(ragged_q) + int(ragged_kv))
         # Grid bound for the SM90 single-tile schedulers (including padding CTAs).
-        n_ctas = (total_k // tile_n + batch_size) * num_head
+        n_ctas = (total_k // tile_n + batch_size) * (num_head_kv if bwd_head_loop else num_head)
         bwd_tensormap_workspace = torch.empty((n_ctas, n_desc, 16), dtype=torch.int64, device=device)
         if split_sm90:
             q_ctas = (total_q // tile_m + batch_size) * num_head
@@ -3138,6 +3147,7 @@ def _flash_attn_bwd(
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 dQ_single_wg=config.dQ_single_wg,
+                single_wg_sdp=config.single_wg_sdp,
                 prefix_idx=bwd_prefix_idx,
                 prescale_scores=prescale_scores,
                 spt=config.spt,
@@ -3145,7 +3155,8 @@ def _flash_attn_bwd(
             )
             fa_bwd_obj = (
                 FlashAttentionBackwardSm90Split(
-                    sm90_kernel(split_mode="dq"), sm90_kernel(split_mode="dkv")
+                    sm90_kernel(split_mode="dq"),
+                    sm90_kernel(split_mode="dkv", head_loop=bwd_head_loop),
                 )
                 if split_sm90 else sm90_kernel()
             )

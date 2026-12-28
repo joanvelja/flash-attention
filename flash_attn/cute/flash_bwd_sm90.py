@@ -110,6 +110,8 @@ class FlashAttentionBackwardSm90:
         prescale_scores: cutlass.Constexpr[bool] = False,
         *,
         split_mode: Optional[str] = None,
+        head_loop: bool = False,
+        single_wg_sdp: bool = False,
         hdim_multiple_of: int,
         spt: bool,
         registers: Sm90BwdRegisters,
@@ -150,6 +152,17 @@ class FlashAttentionBackwardSm90:
         self.dq_owner = split_mode == "dq"
         self.fused_dq = split_mode is None
         self.compute_dkv = split_mode != "dq"
+        # A grouped dKV CTA owns an entire KV head's N tile. Its grid coordinate
+        # is a KV head, but Q/dO, row statistics and callbacks use the true Q head.
+        assert not head_loop or (split_mode == "dkv" and qhead_per_kvhead > 1)
+        self.head_loop = head_loop
+        self.heads_per_tile = qhead_per_kvhead if head_loop else 1
+        self.direct_dkv = self.heads_per_tile == qhead_per_kvhead
+        # Score ownership is independent of the dQ/dK/dV feature partitions.
+        assert not single_wg_sdp or split_mode is not None
+        self.single_wg_sdp = single_wg_sdp
+        self.num_wg_SdP = 1 if single_wg_sdp else self.num_wg_mma
+        self.score_columns = tile_n // (self.num_wg_SdP // AtomLayoutMSdP)
         if split_mode is not None:
             assert (head_dim, head_dim_v) == (512, 512)
             assert (tile_m, tile_n) == (64, 32) and num_threads == 384
@@ -236,8 +249,8 @@ class FlashAttentionBackwardSm90:
         mLSE_type: Type[cutlass.Numeric],
         mdPsum_type: Type[cutlass.Numeric],
         mdQaccum_type: Type[cutlass.Numeric],
-        mdK_type: Type[cutlass.Numeric],
-        mdV_type: Type[cutlass.Numeric],
+        mdK_type: Optional[Type[cutlass.Numeric]],
+        mdV_type: Optional[Type[cutlass.Numeric]],
     ):
         # Get the data type and check if it is fp16 or bf16
         if const_expr(not (mQ_type == mK_type == mV_type == mdO_type)):
@@ -256,7 +269,7 @@ class FlashAttentionBackwardSm90:
                 raise TypeError("dQaccum tensor must be Float32")
         else:
             assert mdQaccum_type is None, "The dKV-only kernel does not consume dQ"
-        if const_expr(self.qhead_per_kvhead == 1):
+        if const_expr(self.direct_dkv):
             if const_expr(not (mdK_type == mdV_type == mQ_type)):
                 raise TypeError("mdK and mdV tensors must have the same data type as mQ")
         elif const_expr(self.compute_dkv):
@@ -308,14 +321,13 @@ class FlashAttentionBackwardSm90:
             2 if self.dq_owner else None,
         )
         # Accommodate both S and S.T
-        wg_n_SdP = self.num_wg_mma // self.AtomLayoutMSdP
         wg_n_dKV = self.AtomLayoutNdKV
         self.sPdS_layout = sm90_utils.make_smem_layout(
             self.dtype,
             LayoutEnum.ROW_MAJOR,
             (self.tile_m, self.tile_n),
             stage=self.PdS_stage,
-            major_mode_size=math.gcd(self.tile_n // wg_n_SdP, self.tile_n // wg_n_dKV),
+            major_mode_size=math.gcd(self.score_columns, self.tile_n // wg_n_dKV),
         )
         self.sdQaccum_layout = cute.make_layout(
             (self.tile_m * self.tile_hdim // self.num_wg_dQ, self.num_wg_dQ)
@@ -353,7 +365,7 @@ class FlashAttentionBackwardSm90:
     def _get_tiled_mma(self):
         maybe_swap_mn = lambda shape, swap: (shape[1], shape[0], *shape[2:]) if swap else shape
         # S = Q @ K.T, dP = dO @ V.T
-        atom_layout_SdP = (self.AtomLayoutMSdP, self.num_wg_mma // self.AtomLayoutMSdP, 1)
+        atom_layout_SdP = (self.AtomLayoutMSdP, self.num_wg_SdP // self.AtomLayoutMSdP, 1)
         tiler_mn_SdP = (self.tile_m // atom_layout_SdP[0], self.tile_n // atom_layout_SdP[1])
         tiled_mma_SdP = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
@@ -480,8 +492,8 @@ class FlashAttentionBackwardSm90:
         mLSE: cute.Tensor,
         mdPsum: cute.Tensor,
         mdQaccum: Optional[cute.Tensor],
-        mdK: cute.Tensor,
-        mdV: cute.Tensor,
+        mdK: Optional[cute.Tensor],
+        mdV: Optional[cute.Tensor],
         softmax_scale: Float32,
         mCuSeqlensQ: Optional[cute.Tensor] = None,
         mCuSeqlensK: Optional[cute.Tensor] = None,
@@ -501,9 +513,8 @@ class FlashAttentionBackwardSm90:
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
-        # For GQA (qhead_per_kvhead > 1), multiple Q heads accumulate into the same dK/dV,
-        # so we need the float32 accum path + postprocess.
-        # For varlen_k with qhead_per_kvhead == 1, we use ragged TMA tensors.
+        # Only tiles sharing a KV output need FP32 accumulators and postprocessing.
+        # A single owner uses direct stores, including ragged TMA for varlen K.
         self.varlen_k = mCuSeqlensK is not None or mSeqUsedK is not None
 
         self._check_type(
@@ -526,9 +537,9 @@ class FlashAttentionBackwardSm90:
             return layout_utils.select(t, [1, 3, 2, 0] if cute.rank(t.shape) == 4 else [0, 2, 1])
 
         mQ, mK, mV, mdO = [_qkv_transpose(t) for t in (mQ, mK, mV, mdO)]
-        if const_expr(self.qhead_per_kvhead == 1):
+        if const_expr(self.direct_dkv):
             mdK, mdV = [_qkv_transpose(t) for t in (mdK, mdV)]
-        else:
+        elif const_expr(mdK is not None):
             # Accum tensors are (b, n, s*h) for non-varlen and (n, s*h) for varlen.
             accum_transpose = [2, 1, 0] if cute.rank(mdK.shape) == 3 else [1, 0]
             mdK, mdV = [layout_utils.select(t, accum_transpose) for t in (mdK, mdV)]
@@ -546,7 +557,7 @@ class FlashAttentionBackwardSm90:
         if const_expr(self.deterministic and self.fused_dq):
             assert mdQ_semaphore is not None
             mdQ_semaphore = layout_utils.select(mdQ_semaphore, mode=[2, 3, 1, 0])
-        if const_expr(self.deterministic and self.compute_dkv and self.qhead_per_kvhead > 1):
+        if const_expr(self.deterministic and self.compute_dkv and not self.direct_dkv):
             assert mdK_semaphore is not None
             assert mdV_semaphore is not None
             mdK_semaphore, mdV_semaphore = [
@@ -556,8 +567,11 @@ class FlashAttentionBackwardSm90:
             mdK_semaphore = None
             mdV_semaphore = None
 
-        self.num_mma_threads = tiled_mma_SdP.size
+        # Even with one score producer, both groups wait and release the load
+        # stages, rendezvous on P/dS, and participate in the gradient epilogue.
+        self.num_mma_threads = tiled_mma_dK.size
         assert self.num_mma_threads + 128 == self.num_threads
+        assert tiled_mma_SdP.size == self.num_wg_SdP * 128
 
         self.num_threads_per_warp_group = 128
         self.num_producer_threads = 32
@@ -636,7 +650,7 @@ class FlashAttentionBackwardSm90:
                 cute.select(self.sQ_layout, mode=[0, 1]),
                 (self.tile_m, self.tile_hdim),
             )
-        if const_expr(self.compute_dkv and self.qhead_per_kvhead == 1):
+        if const_expr(self.compute_dkv and self.direct_dkv):
             mdK_tma = (
                 fa_copy_utils.create_ragged_tensor_for_tma_store(mdK, ragged_dim=0)
                 if self.varlen_k
@@ -695,13 +709,13 @@ class FlashAttentionBackwardSm90:
         else:
             if const_expr(mCuSeqlensK is not None or mSeqUsedK is not None):
                 TileScheduler = SingleTileVarlenScheduler
-            elif const_expr(self.deterministic):
+            elif const_expr(self.deterministic and not self.head_loop):
                 TileScheduler = SingleTileLPTBwdScheduler
             else:
                 TileScheduler = SingleTileScheduler
             tile_sched_args = TileSchedulerArguments(
                 cute.ceil_div(cute.size(mK.shape[0]), self.tile_n),
-                cute.size(mQ.shape[2]),
+                cute.size(mK.shape[2]) if const_expr(self.head_loop) else cute.size(mQ.shape[2]),
                 cute.size(mK.shape[3])
                 if const_expr(mCuSeqlensK is None)
                 else cute.size(mCuSeqlensK.shape[0] - 1),  # num_batch
@@ -718,8 +732,9 @@ class FlashAttentionBackwardSm90:
                 qhead_per_kvhead_packgqa=1,
                 element_size=self.dtype.width // 8,
                 is_persistent=False,
-                lpt=self.spt,
-                head_swizzle=self.deterministic,
+                # Full ownership has no dQ or dKV locks. Keep N contiguous for each KV head.
+                lpt=self.spt and not self.head_loop,
+                head_swizzle=self.deterministic and not self.head_loop,
                 cu_total_m_blocks_ptr=mCuTotalMBlocks,
             )
 
@@ -744,10 +759,11 @@ class FlashAttentionBackwardSm90:
             fastdiv_mods = (seqlen_q_divmod, seqlen_k_divmod)
 
         qhead_per_kvhead_divmod = None
-        if const_expr(self.qhead_per_kvhead > 1):
+        if const_expr(self.qhead_per_kvhead > 1 and not self.head_loop):
             qhead_per_kvhead_divmod = FastDivmodDivisorV2(self.qhead_per_kvhead)
 
         self.use_block_sparsity = cutlass.const_expr(blocksparse_tensors is not None)
+        assert not self.head_loop or not self.use_block_sparsity
 
         if const_expr(window_size_left is not None):
             window_size_left = Int32(window_size_left)
@@ -764,8 +780,8 @@ class FlashAttentionBackwardSm90:
             mdO_gmem,
             tensormap_workspace if const_expr(self.ragged_kv_tma or self.ragged_q_tma) else None,
             tma_tensor_dO,
-            tma_tensor_dK if const_expr(self.qhead_per_kvhead == 1) else mdK,
-            tma_tensor_dV if const_expr(self.qhead_per_kvhead == 1) else mdV,
+            tma_tensor_dK if const_expr(self.direct_dkv) else mdK,
+            tma_tensor_dV if const_expr(self.direct_dkv) else mdV,
             tma_atom_Q,
             tma_atom_K,
             tma_atom_V,
@@ -827,8 +843,8 @@ class FlashAttentionBackwardSm90:
         mdO_gmem: Optional[cute.Tensor],
         tensormap_workspace: Optional[cute.Tensor],  # (num_ctas, n_desc, 16) Int64
         mdO: cute.Tensor,
-        mdK: cute.Tensor,
-        mdV: cute.Tensor,
+        mdK: Optional[cute.Tensor],
+        mdV: Optional[cute.Tensor],
         tma_atom_Q: cute.CopyAtom,
         tma_atom_K: cute.CopyAtom,
         tma_atom_V: cute.CopyAtom,
@@ -1074,7 +1090,14 @@ class FlashAttentionBackwardSm90:
                 blocksparse_tensors,
                 qhead_per_kvhead_divmod,
             )
-            if const_expr(not self.fused_dq and not self.dq_owner):
+            if const_expr(self.single_wg_sdp):
+                if warp_idx < 8:
+                    cute.arch.setmaxregister_increase(self.num_mma_regs_wg0)
+                    self.mma(*mma_args, is_dQ_wg=self.dq_owner, is_sdp_wg=True)
+                else:
+                    cute.arch.setmaxregister_increase(self.num_mma_regs_wg1)
+                    self.mma(*mma_args, is_dQ_wg=self.dq_owner, is_sdp_wg=False)
+            elif const_expr(not self.fused_dq and not self.dq_owner):
                 cute.arch.setmaxregister_increase(self.num_mma_regs_wg0)
                 self.mma(*mma_args, is_dQ_wg=False)
             elif const_expr(self.num_wg_dQ == self.num_wg_mma):
@@ -1122,6 +1145,143 @@ class FlashAttentionBackwardSm90:
         for slot in slots:
             acquire_tensormap(manager, slot)
         return tuple(manager.get_tensormap_ptr(p, cute.AddressSpace.generic) for p in slots)
+
+    @cute.jit
+    def _run_dkv_heads(self, tile_head, state_q, state_do, run_head: Callable):
+        # Both sides of the pipeline must walk the same heads in the same order.
+        # An odd M count leaves Q/dO in opposite slots for the next head.
+        if const_expr(self.head_loop):
+            for h in cutlass.range(self.heads_per_tile, unroll=1):
+                state_q, state_do = run_head(
+                    tile_head * self.heads_per_tile + h, h != 0, state_q, state_do
+                )
+        else:
+            state_q, state_do = run_head(tile_head, False, state_q, state_do)
+        return state_q, state_do
+
+    @cute.jit
+    def _load_q_head(
+        self,
+        head_idx_q,
+        accumulate,
+        producer_state_Q,
+        producer_state_dO,
+        seqlen,
+        batch_idx,
+        n_block,
+        m_block_min,
+        m_block_max,
+        q_inputs,
+        q_smem,
+        q_atoms,
+        desc_ptrs,
+        load_K,
+        load_V,
+        pipeline_Q,
+        pipeline_dO,
+        blocksparse_tensors,
+    ):
+        mQ, mdO, mLSE, mdPsum = q_inputs
+        sQ, sdO, sLSE, sdPsum = q_smem
+        tma_atom_Q, tma_atom_dO = q_atoms
+        mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx_q]
+        mLSE_cur = seqlen.offset_batch_Q(mLSE, batch_idx, dim=2, padded=True)[None, head_idx_q]
+        mdO_cur = seqlen.offset_batch_Q(mdO, batch_idx, dim=3)[None, None, head_idx_q]
+        mdPsum_cur = seqlen.offset_batch_Q(mdPsum, batch_idx, dim=2, padded=True)[None, head_idx_q]
+        gQ = cute.local_tile(mQ_cur, (self.tile_m, self.tile_hdim), (None, 0))
+        gdO = cute.local_tile(mdO_cur, (self.tile_m, self.tile_hdimv), (None, 0))
+        gLSE = cute.local_tile(mLSE_cur, (self.tile_m,), (None,))
+        gdPsum = cute.local_tile(mdPsum_cur, (self.tile_m,), (None,))
+
+        load_Q, _, _ = copy_utils.tma_get_copy_fn(
+            tma_atom_Q,
+            0,
+            cute.make_layout(1),
+            gQ,
+            sQ,
+            **({"tma_desc_ptr": desc_ptrs[-2]} if const_expr(self.ragged_q_tma) else {}),
+        )
+        load_Q = copy_utils.tma_producer_copy_fn(load_Q, pipeline_Q)
+        load_dO, _, _ = copy_utils.tma_get_copy_fn(
+            tma_atom_dO,
+            0,
+            cute.make_layout(1),
+            gdO,
+            sdO,
+            **({"tma_desc_ptr": desc_ptrs[-1]} if const_expr(self.ragged_q_tma) else {}),
+        )
+        load_dO = copy_utils.tma_producer_copy_fn(load_dO, pipeline_dO)
+        load_LSE = copy_utils.cpasync_bulk_get_copy_fn(gLSE, sLSE)
+        load_LSE = self.resident_producer_copy_fn(load_LSE, pipeline_Q)
+        load_dPsum = copy_utils.cpasync_bulk_get_copy_fn(gdPsum, sdPsum)
+        load_dPsum = self.resident_producer_copy_fn(load_dPsum, pipeline_dO)
+
+        if const_expr(not self.use_block_sparsity):
+            # Only the very first Q/dO pair carries the resident K/V loads.
+            m_block_start = Int32(m_block_min)
+            if const_expr(not self.head_loop) or not accumulate:
+                pipeline_Q.producer_acquire(
+                    producer_state_Q, extra_tx_count=self.tma_copy_bytes["K"]
+                )
+                load_K(tma_bar_ptr=pipeline_Q.producer_get_barrier(producer_state_Q))
+                load_Q(m_block_min, producer_state=producer_state_Q)
+                # Wait for bwd preprocess to finish writing LSE and dPsum
+                cute.arch.griddepcontrol_wait()
+                load_LSE(m_block_min, producer_state=producer_state_Q)
+                first_dO_state = (
+                    producer_state_dO
+                    if const_expr(self.alias_stream_slots or self.Q_stage != self.dO_stage)
+                    else producer_state_Q
+                )
+                pipeline_dO.producer_acquire(
+                    first_dO_state, extra_tx_count=self.tma_copy_bytes["V"]
+                )
+                load_V(tma_bar_ptr=pipeline_dO.producer_get_barrier(first_dO_state))
+                load_dO(m_block_min, producer_state=first_dO_state)
+                load_dPsum(m_block_min, producer_state=first_dO_state)
+                producer_state_Q.advance()
+                producer_state_dO.advance()
+                m_block_start += 1
+
+            for m_block in cutlass.range(m_block_start, m_block_max, unroll=1):
+                pipeline_Q.producer_acquire(producer_state_Q)
+                load_Q(m_block, producer_state=producer_state_Q)
+                load_LSE(m_block, producer_state=producer_state_Q)
+                producer_state_dO_cur = (
+                    producer_state_dO
+                    if const_expr(self.alias_stream_slots or self.Q_stage != self.dO_stage)
+                    else producer_state_Q
+                )
+                pipeline_dO.producer_acquire(producer_state_dO_cur)
+                load_dO(m_block, producer_state=producer_state_dO_cur)
+                load_dPsum(m_block, producer_state=producer_state_dO_cur)
+                producer_state_Q.advance()
+                producer_state_dO.advance()
+        else:
+            # The wait for bwd preprocess that the dense arm above does inline sits
+            # in _load_q_do_block_sm90, at the same point in the load order.
+            producer_state_Q, producer_state_dO = produce_block_sparse_q_loads_bwd_sm90(
+                blocksparse_tensors,
+                batch_idx,
+                head_idx_q,
+                n_block,
+                producer_state_Q,
+                producer_state_dO,
+                pipeline_Q,
+                pipeline_dO,
+                load_K,
+                load_V,
+                load_Q,
+                load_dO,
+                load_LSE,
+                load_dPsum,
+                self.tma_copy_bytes["K"],
+                self.tma_copy_bytes["V"],
+                Q_stage_eq_dO_stage=(self.Q_stage == self.dO_stage),
+                q_subtile_factor=self.q_subtile_factor,
+                m_block_max=m_block_max,
+            )
+        return producer_state_Q, producer_state_dO
 
     @cute.jit
     def load(
@@ -1233,9 +1393,7 @@ class FlashAttentionBackwardSm90:
                 n_block, head_idx, batch_idx, _ = work_tile.tile_idx
                 seqlen = SeqlenInfoCls(batch_idx)
                 head_idx_kv = (
-                    head_idx
-                    if const_expr(self.qhead_per_kvhead == 1)
-                    else head_idx // qhead_per_kvhead_divmod
+                    head_idx if const_expr(self.direct_dkv) else head_idx // qhead_per_kvhead_divmod
                 )
                 mK_cur, mV_cur = [
                     seqlen.offset_batch_K(t, batch_idx, dim=3)[None, None, head_idx_kv]
@@ -1244,19 +1402,6 @@ class FlashAttentionBackwardSm90:
                 kv_block = n_block
                 gK = cute.local_tile(mK_cur, (self.tile_n, self.tile_hdim), (kv_block, 0))
                 gV = cute.local_tile(mV_cur, (self.tile_n, self.tile_hdimv), (kv_block, 0))
-
-                mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
-                mLSE_cur = seqlen.offset_batch_Q(mLSE, batch_idx, dim=2, padded=True)[
-                    None, head_idx
-                ]
-                mdO_cur = seqlen.offset_batch_Q(mdO, batch_idx, dim=3)[None, None, head_idx]
-                mdPsum_cur = seqlen.offset_batch_Q(mdPsum, batch_idx, dim=2, padded=True)[
-                    None, head_idx
-                ]
-                gQ = cute.local_tile(mQ_cur, (self.tile_m, self.tile_hdim), (None, 0))
-                gdO = cute.local_tile(mdO_cur, (self.tile_m, self.tile_hdimv), (None, 0))
-                gLSE = cute.local_tile(mLSE_cur, (self.tile_m,), (None,))
-                gdPsum = cute.local_tile(mdPsum_cur, (self.tile_m,), (None,))
 
                 load_K, _, _ = copy_utils.tma_get_copy_fn(
                     tma_atom_K,
@@ -1276,29 +1421,6 @@ class FlashAttentionBackwardSm90:
                     single_stage=True,
                     **({"tma_desc_ptr": desc_ptrs[1]} if const_expr(self.ragged_kv_tma) else {}),
                 )
-                load_Q, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_Q,
-                    0,
-                    cute.make_layout(1),
-                    gQ,
-                    sQ,
-                    **({"tma_desc_ptr": desc_ptrs[-2]} if const_expr(self.ragged_q_tma) else {}),
-                )
-                load_Q = copy_utils.tma_producer_copy_fn(load_Q, pipeline_Q)
-                load_dO, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_dO,
-                    0,
-                    cute.make_layout(1),
-                    gdO,
-                    sdO,
-                    **({"tma_desc_ptr": desc_ptrs[-1]} if const_expr(self.ragged_q_tma) else {}),
-                )
-                load_dO = copy_utils.tma_producer_copy_fn(load_dO, pipeline_dO)
-                load_LSE = copy_utils.cpasync_bulk_get_copy_fn(gLSE, sLSE)
-                load_LSE = self.resident_producer_copy_fn(load_LSE, pipeline_Q)
-                load_dPsum = copy_utils.cpasync_bulk_get_copy_fn(gdPsum, sdPsum)
-                load_dPsum = self.resident_producer_copy_fn(load_dPsum, pipeline_dO)
-
                 m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block)
 
                 if const_expr(not self.use_block_sparsity):
@@ -1352,70 +1474,26 @@ class FlashAttentionBackwardSm90:
                             )
                             for slot in tensormap_gmem:
                                 acquire_tensormap(tensormap_manager, slot)
-                    if const_expr(not self.use_block_sparsity):
-                        first_m_block = m_block_min
-                        pipeline_Q.producer_acquire(
-                            producer_state_Q, extra_tx_count=self.tma_copy_bytes["K"]
-                        )
-                        load_K(tma_bar_ptr=pipeline_Q.producer_get_barrier(producer_state_Q))
-                        load_Q(first_m_block, producer_state=producer_state_Q)
-                        # Wait for bwd preprocess to finish writing LSE and dPsum
-                        cute.arch.griddepcontrol_wait()
-                        load_LSE(first_m_block, producer_state=producer_state_Q)
-                        producer_state_dO_cur = (
-                            producer_state_dO
-                            if const_expr(self.alias_stream_slots or self.Q_stage != self.dO_stage)
-                            else producer_state_Q
-                        )
-                        pipeline_dO.producer_acquire(
-                            producer_state_dO_cur, extra_tx_count=self.tma_copy_bytes["V"]
-                        )
-                        load_V(tma_bar_ptr=pipeline_dO.producer_get_barrier(producer_state_dO_cur))
-                        load_dO(first_m_block, producer_state=producer_state_dO_cur)
-                        load_dPsum(first_m_block, producer_state=producer_state_dO_cur)
-                        producer_state_Q.advance()
-                        producer_state_dO.advance()
-
-                        for m_block in cutlass.range(m_block_min + 1, m_block_max, unroll=1):
-                            pipeline_Q.producer_acquire(producer_state_Q)
-                            load_Q(m_block, producer_state=producer_state_Q)
-                            load_LSE(m_block, producer_state=producer_state_Q)
-                            producer_state_dO_cur = (
-                                producer_state_dO
-                                if const_expr(
-                                    self.alias_stream_slots or self.Q_stage != self.dO_stage
-                                )
-                                else producer_state_Q
-                            )
-                            pipeline_dO.producer_acquire(producer_state_dO_cur)
-                            load_dO(m_block, producer_state=producer_state_dO_cur)
-                            load_dPsum(m_block, producer_state=producer_state_dO_cur)
-                            producer_state_Q.advance()
-                            producer_state_dO.advance()
-                    else:
-                        # The wait for bwd preprocess that the dense arm above does inline sits
-                        # in _load_q_do_block_sm90, at the same point in the load order.
-                        producer_state_Q, producer_state_dO = produce_block_sparse_q_loads_bwd_sm90(
-                            blocksparse_tensors,
-                            batch_idx,
-                            head_idx,
-                            n_block,
-                            producer_state_Q,
-                            producer_state_dO,
-                            pipeline_Q,
-                            pipeline_dO,
-                            load_K,
-                            load_V,
-                            load_Q,
-                            load_dO,
-                            load_LSE,
-                            load_dPsum,
-                            self.tma_copy_bytes["K"],
-                            self.tma_copy_bytes["V"],
-                            Q_stage_eq_dO_stage=(self.Q_stage == self.dO_stage),
-                            q_subtile_factor=self.q_subtile_factor,
-                            m_block_max=m_block_max,
-                        )
+                    load_head = partial(
+                        self._load_q_head,
+                        seqlen=seqlen,
+                        batch_idx=batch_idx,
+                        n_block=n_block,
+                        m_block_min=m_block_min,
+                        m_block_max=m_block_max,
+                        q_inputs=(mQ, mdO, mLSE, mdPsum),
+                        q_smem=(sQ, sdO, sLSE, sdPsum),
+                        q_atoms=(tma_atom_Q, tma_atom_dO),
+                        desc_ptrs=desc_ptrs,
+                        load_K=load_K,
+                        load_V=load_V,
+                        pipeline_Q=pipeline_Q,
+                        pipeline_dO=pipeline_dO,
+                        blocksparse_tensors=blocksparse_tensors,
+                    )
+                    producer_state_Q, producer_state_dO = self._run_dkv_heads(
+                        head_idx, producer_state_Q, producer_state_dO, load_head
+                    )
 
                 tile_scheduler.prefetch_next_work()
                 tile_scheduler.advance_to_next_work()
@@ -1689,14 +1767,67 @@ class FlashAttentionBackwardSm90:
         )
 
     @cute.jit
+    def _mma_q_head(
+        self,
+        head_idx_q,
+        dKV_accumulate,
+        consumer_state_Q,
+        consumer_state_dO,
+        mask,
+        batch_idx,
+        n_block,
+        m_block_min,
+        m_block_max,
+        thr_mma_SdP,
+        aux_data,
+        mma_one_m_block_all,
+        score_mod_fn_cur,
+        score_mod_bwd_fn_cur,
+    ):
+        mask_fn = partial(
+            self.mask_tile,
+            mask=mask,
+            batch_idx=batch_idx,
+            head_idx=head_idx_q,
+            n_block=n_block,
+            thr_mma=thr_mma_SdP,
+            mask_seqlen=True,
+            mask_causal=self.is_causal,
+            mask_local=self.is_local,
+            mask_mod=self.mask_mod,
+            aux_data=aux_data,
+        )
+        for m_block in cutlass.range(m_block_min, m_block_max, unroll=1):
+            consumer_state_Q, consumer_state_dO = mma_one_m_block_all(
+                m_block,
+                consumer_state_Q,
+                consumer_state_dO,
+                mask_fn=mask_fn,
+                score_mod_fn=partial(score_mod_fn_cur, head_idx=head_idx_q),
+                score_mod_bwd_fn=partial(score_mod_bwd_fn_cur, head_idx=head_idx_q),
+                dKV_accumulate=dKV_accumulate,
+            )
+            dKV_accumulate = True
+        return consumer_state_Q, consumer_state_dO
+
+    @cute.jit
+    def _sync_mma(self, sync: pipeline.NamedBarrier):
+        # The score producer and its peer reach the same barrier ID from
+        # different instruction sites. Both groups must participate.
+        if const_expr(self.single_wg_sdp):
+            sync.arrive_and_wait_unaligned()
+        else:
+            sync.arrive_and_wait()
+
+    @cute.jit
     def mma(
         self,
         tiled_mma_SdP: cute.TiledMma,
         tiled_mma_dK: cute.TiledMma,
         tiled_mma_dV: cute.TiledMma,
         tiled_mma_dQ: cute.TiledMma,
-        mdK: cute.Tensor,
-        mdV: cute.Tensor,
+        mdK: Optional[cute.Tensor],
+        mdV: Optional[cute.Tensor],
         mdK_semaphore: Optional[cute.Tensor],
         mdV_semaphore: Optional[cute.Tensor],
         mdQaccum: Optional[cute.Tensor],
@@ -1727,13 +1858,19 @@ class FlashAttentionBackwardSm90:
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         qhead_per_kvhead_divmod: Optional[FastDivmodDivisorV2] = None,
         is_dQ_wg: cutlass.Constexpr[bool] = True,
+        is_sdp_wg: cutlass.Constexpr[bool] = True,
     ):
         warp_group_idx = cute.arch.make_warp_uniform(tidx // self.num_threads_per_warp_group)
         warp_group_thread_layout = cute.make_layout(
             self.num_wg_mma, stride=self.num_threads_per_warp_group
         )
-        thr_mma_SdP = tiled_mma_SdP.get_slice(tidx)
-        wg_mma_SdP = tiled_mma_SdP.get_slice(warp_group_thread_layout(warp_group_idx))
+        # A single score group owns all N columns. Do not fold the gradient
+        # thread index: each group still owns its own 256 feature columns.
+        score_tid = tidx % tiled_mma_SdP.size if const_expr(self.single_wg_sdp) else tidx
+        thr_mma_SdP = tiled_mma_SdP.get_slice(score_tid)
+        wg_mma_SdP = tiled_mma_SdP.get_slice(
+            0 if const_expr(self.single_wg_sdp) else warp_group_thread_layout(warp_group_idx)
+        )
         wg_mma_dK = tiled_mma_dK.get_slice(warp_group_thread_layout(warp_group_idx))
         wg_mma_dV = tiled_mma_dV.get_slice(warp_group_thread_layout(warp_group_idx))
         wg_mma_dQ = None
@@ -1817,25 +1954,24 @@ class FlashAttentionBackwardSm90:
 
         # Smem copy atom tiling for P/dS R2S
         copy_P_r2s = None
-        mms_PdS = self.tile_n // (self.num_wg_mma // self.AtomLayoutMSdP)
         if const_expr(sP is not None):
             sP_cpy = sP if const_expr(not self.SdP_swapAB) else sPt
             copy_P_r2s, _, _ = copy_utils.get_smem_store_C(
                 tiled_mma_SdP,
                 sP_cpy,
-                tidx,
+                score_tid,
                 transpose=self.SdP_swapAB,
                 position_independent=True,
-                major_mode_size=mms_PdS,
+                major_mode_size=self.score_columns,
             )
         sdS_cpy = sdS if const_expr(not self.SdP_swapAB) else sdSt
         copy_dS_r2s, _, _ = copy_utils.get_smem_store_C(
             tiled_mma_SdP,
             sdS_cpy,
-            tidx,
+            score_tid,
             transpose=self.SdP_swapAB,
             position_independent=True,
-            major_mode_size=mms_PdS,
+            major_mode_size=self.score_columns,
         )
 
         tLSEsLSE = layout_utils.mma_partition_C_vec(
@@ -1860,7 +1996,7 @@ class FlashAttentionBackwardSm90:
             smem_thr_copy_dQaccum = r2s_tiled_copy_dQaccum.get_slice(tidx)
             tdQsdQaccum = smem_thr_copy_dQaccum.partition_D(sdQaccum)
 
-        PdS_barrier = cutlass.pipeline.NamedBarrier(
+        PdS_barrier = pipeline.NamedBarrier(
             barrier_id=int(NamedBarrierBwd.PdS), num_threads=self.num_mma_threads
         )
 
@@ -1885,6 +2021,7 @@ class FlashAttentionBackwardSm90:
             # acc_dV=acc_dV,
             # acc_dK=acc_dK,
             is_dQ_wg=is_dQ_wg,
+            is_sdp_wg=is_sdp_wg,
         )
 
         consumer_state_Q = self.make_operand_state(
@@ -1920,6 +2057,7 @@ class FlashAttentionBackwardSm90:
                 aux_data,
                 consumer_state_Q,
                 consumer_state_dO,
+                is_sdp_wg=is_sdp_wg,
             )
             return
 
@@ -1948,31 +2086,23 @@ class FlashAttentionBackwardSm90:
                 )
 
             mask = AttentionMaskCls(seqlen)
-            score_mod_fn = partial(
+            score_mod_fn_cur = partial(
                 self.apply_score_mod,
                 thr_mma_SdP=thr_mma_SdP,
                 softmax_scale=softmax_scale,
                 aux_data=aux_data,
                 fastdiv_mods=fastdiv_mods,
+                batch_idx=batch_idx,
+                n_block=n_block,
+                seqlen_info=seqlen,
             )
-            score_mod_bwd_fn = partial(
+            score_mod_bwd_fn_cur = partial(
                 self.apply_score_mod_bwd,
                 thr_mma_SdP=thr_mma_SdP,
                 softmax_scale=softmax_scale,
                 aux_data=aux_data,
                 fastdiv_mods=fastdiv_mods,
-            )
-            score_mod_fn_cur = partial(
-                score_mod_fn,
                 batch_idx=batch_idx,
-                head_idx=head_idx,
-                n_block=n_block,
-                seqlen_info=seqlen,
-            )
-            score_mod_bwd_fn_cur = partial(
-                score_mod_bwd_fn,
-                batch_idx=batch_idx,
-                head_idx=head_idx,
                 n_block=n_block,
                 seqlen_info=seqlen,
             )
@@ -1998,31 +2128,22 @@ class FlashAttentionBackwardSm90:
 
             if process_tile:
                 if const_expr(not self.use_block_sparsity):
-                    mask_fn = partial(
-                        self.mask_tile,
+                    mma_head = partial(
+                        self._mma_q_head,
                         mask=mask,
                         batch_idx=batch_idx,
-                        head_idx=head_idx,
                         n_block=n_block,
-                        thr_mma=thr_mma_SdP,
-                        mask_seqlen=True,
-                        mask_causal=self.is_causal,
-                        mask_local=self.is_local,
-                        mask_mod=self.mask_mod,
+                        m_block_min=m_block_min,
+                        m_block_max=m_block_max,
+                        thr_mma_SdP=thr_mma_SdP,
                         aux_data=aux_data,
+                        mma_one_m_block_all=mma_one_m_block_all,
+                        score_mod_fn_cur=score_mod_fn_cur,
+                        score_mod_bwd_fn_cur=score_mod_bwd_fn_cur,
                     )
-                    dKV_accumulate = False
-                    for m_block in cutlass.range(m_block_min, m_block_max, unroll=1):
-                        consumer_state_Q, consumer_state_dO = mma_one_m_block_all(
-                            m_block,
-                            consumer_state_Q,
-                            consumer_state_dO,
-                            mask_fn=mask_fn,
-                            score_mod_fn=score_mod_fn_cur,
-                            score_mod_bwd_fn=score_mod_bwd_fn_cur,
-                            dKV_accumulate=dKV_accumulate,
-                        )
-                        dKV_accumulate = True
+                    consumer_state_Q, consumer_state_dO = self._run_dkv_heads(
+                        head_idx, consumer_state_Q, consumer_state_dO, mma_head
+                    )
                 else:
                     consumer_state_Q, consumer_state_dO = consume_block_sparse_mma_bwd_sm90(
                         blocksparse_tensors,
@@ -2037,14 +2158,14 @@ class FlashAttentionBackwardSm90:
                         is_causal=self.is_causal,
                         is_local=self.is_local,
                         thr_mma_SdP=thr_mma_SdP,
-                        score_mod_fn=score_mod_fn_cur,
-                        score_mod_bwd_fn=score_mod_bwd_fn_cur,
+                        score_mod_fn=partial(score_mod_fn_cur, head_idx=head_idx),
+                        score_mod_bwd_fn=partial(score_mod_bwd_fn_cur, head_idx=head_idx),
                         q_subtile_factor=self.q_subtile_factor,
                         m_block_max=m_block_max,
                         aux_data=aux_data,
                     )
 
-                if const_expr(self.qhead_per_kvhead == 1):
+                if const_expr(self.direct_dkv):
                     acc_dK.store(acc_dK.load() * softmax_scale)
                 self.epilogue_dKV(
                     acc_dV,
@@ -2144,7 +2265,7 @@ class FlashAttentionBackwardSm90:
         tidx: Int32,
         softmax_scale: Float32,
         softmax_scale_log2: Float32,
-        PdS_barrier: cutlass.pipeline.NamedBarrier,
+        PdS_barrier: pipeline.NamedBarrier,
         thr_mma_SdP: cute.ThrMma,
         block_info: BlockInfo,
         SeqlenInfoCls: Callable,
@@ -2153,6 +2274,7 @@ class FlashAttentionBackwardSm90:
         aux_data: AuxData,
         consumer_state_K: cutlass.pipeline.PipelineState | pipeline.PipelineStateSimple,
         consumer_state_V: cutlass.pipeline.PipelineState | pipeline.PipelineStateSimple,
+        is_sdp_wg: cutlass.Constexpr[bool],
     ):
         # M-stationary consumer: each warp group owns dQ[:, wg * 256:(wg + 1) * 256] in
         # registers across the n sweep and writes final dQ exactly once.
@@ -2161,7 +2283,7 @@ class FlashAttentionBackwardSm90:
         copy_dQ_r2s, _, _ = copy_utils.get_smem_store_C(
             tiled_mma_dQ, sdQ, tidx, position_independent=True
         )
-        epi_barrier = cutlass.pipeline.NamedBarrier(
+        epi_barrier = pipeline.NamedBarrier(
             barrier_id=int(NamedBarrierBwd.Epilogue), num_threads=self.num_mma_threads
         )
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -2223,6 +2345,7 @@ class FlashAttentionBackwardSm90:
                         mask_fn=mask_fn,
                         score_mod_fn=partial(self.apply_score_mod, **score_args),
                         score_mod_bwd_fn=partial(self.apply_score_mod_bwd, **score_args),
+                        is_sdp_wg=is_sdp_wg,
                     )
                 # Retire the final dQ GEMM, free the last K/V stages.
                 warpgroup.wait_group(0)
@@ -2233,13 +2356,13 @@ class FlashAttentionBackwardSm90:
                 # a scratch buffer, so this CTA must explicitly write its zero output.
                 acc_dQ.fill(0.0)
 
-            # Both WGs read all of Q for S. Retiring only our own WGMMA is not enough:
+            # A peer may still be reading Q for S. Retiring only our own WGMMA is not enough:
             # rendezvous before either WG reuses sQ as the final dQ store buffer.
-            epi_barrier.arrive_and_wait()
+            self._sync_mma(epi_barrier)
             acc_dQ.store(acc_dQ.load() * softmax_scale)
             copy_dQ_r2s(acc_dQ, dst_idx=None)
             cute.arch.fence_view_async_shared()
-            epi_barrier.arrive_and_wait()
+            self._sync_mma(epi_barrier)
 
             mdQ_cur = seqlen.offset_batch_Q(mdQ, batch_idx, dim=3, ragged=self.is_varlen_q)[
                 None, None, head_idx
@@ -2273,10 +2396,11 @@ class FlashAttentionBackwardSm90:
         tLSEsdPsum: cute.Tensor,
         softmax_scale: Float32,
         softmax_scale_log2: Float32,
-        PdS_barrier: cutlass.pipeline.NamedBarrier,
+        PdS_barrier: pipeline.NamedBarrier,
         mask_fn: Callable,
         score_mod_fn: Callable,
         score_mod_bwd_fn: Callable,
+        is_sdp_wg: cutlass.Constexpr[bool],
     ):
         is_first = n_block == n_block_min
         smem_idx_PdS = n_block % self.PdS_stage
@@ -2288,56 +2412,61 @@ class FlashAttentionBackwardSm90:
             consumer_state_K.advance()
         # (1) [GEMM 1] S = Q @ K^T (Q resident at stage 0; carries Q/LSE on iter 0)
         pipeline_Q.consumer_wait(consumer_state_K, pipeline_Q.consumer_try_wait(consumer_state_K))
-        acc_S = mma_qk_fn(A_idx=0, B_idx=consumer_state_K.index, wg_wait=-1)
-        tLSErLSE = copy_utils.load_s2r(tLSEsLSE[None, 0])
+        if const_expr(is_sdp_wg):
+            acc_S = mma_qk_fn(A_idx=0, B_idx=consumer_state_K.index, wg_wait=-1)
+            tLSErLSE = copy_utils.load_s2r(tLSEsLSE[None, 0])
         # (2) [GEMM 2] dP = dO @ V^T
         pipeline_dO.consumer_wait(consumer_state_V, pipeline_dO.consumer_try_wait(consumer_state_V))
-        acc_dP = mma_dov_fn(A_idx=0, B_idx=consumer_state_V.index, wg_wait=1)
+        if const_expr(is_sdp_wg):
+            acc_dP = mma_dov_fn(A_idx=0, B_idx=consumer_state_V.index, wg_wait=1)
 
-        # (3) [Pointwise 1] P = exp2(S * scale_log2 - LSE)
-        if const_expr(self.score_mod_bwd is not None):
-            acc_S_pre = cute.make_fragment_like(acc_S)
-            cute.autovec_copy(acc_S, acc_S_pre)
-        if const_expr(self.score_mod is not None):
-            score_mod_fn(acc_S, n_block=n_block)
-        elif const_expr(self.prescale_scores):
-            acc_S.store(acc_S.load() * softmax_scale)
-        mask_fn(acc_S, n_block=n_block)
-        acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S, transpose=self.SdP_swapAB)
-        lane_idx = cute.arch.lane_idx()
-        for r in cutlass.range_constexpr(cute.size(acc_S_mn, mode=[0])):
-            lse_val = self._get_stat(tLSErLSE, r, lane_idx, shuffle=self.shuffle_LSE)
-            for c in cutlass.range(cute.size(acc_S_mn, mode=[1]), unroll_full=True):
-                prob = cute.math.exp2(acc_S_mn[r, c] * softmax_scale_log2 - lse_val, fastmath=True)
-                if const_expr(self.score_mod is not None):
-                    prob = Float32(0.0) if lse_val == Float32.inf else prob
-                acc_S_mn[r, c] = prob
-        tLSErdPsum = copy_utils.load_s2r(tLSEsdPsum[None, 0])
+            # (3) [Pointwise 1] P = exp2(S * scale_log2 - LSE)
+            if const_expr(self.score_mod_bwd is not None):
+                acc_S_pre = cute.make_fragment_like(acc_S)
+                cute.autovec_copy(acc_S, acc_S_pre)
+            if const_expr(self.score_mod is not None):
+                score_mod_fn(acc_S, n_block=n_block)
+            elif const_expr(self.prescale_scores):
+                acc_S.store(acc_S.load() * softmax_scale)
+            mask_fn(acc_S, n_block=n_block)
+            acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S, transpose=self.SdP_swapAB)
+            lane_idx = cute.arch.lane_idx()
+            for r in cutlass.range_constexpr(cute.size(acc_S_mn, mode=[0])):
+                lse_val = self._get_stat(tLSErLSE, r, lane_idx, shuffle=self.shuffle_LSE)
+                for c in cutlass.range(cute.size(acc_S_mn, mode=[1]), unroll_full=True):
+                    prob = cute.math.exp2(
+                        acc_S_mn[r, c] * softmax_scale_log2 - lse_val, fastmath=True
+                    )
+                    if const_expr(self.score_mod is not None):
+                        prob = Float32(0.0) if lse_val == Float32.inf else prob
+                    acc_S_mn[r, c] = prob
+            tLSErdPsum = copy_utils.load_s2r(tLSEsdPsum[None, 0])
 
         # (4) [Pointwise 2] dS = P * (dP - dPsum)
         warpgroup.wait_group(0)
         pipeline_dO.consumer_release(consumer_state_V)
         consumer_state_V.advance()
-        acc_dP_mn = layout_utils.reshape_acc_to_mn(acc_dP, transpose=self.SdP_swapAB)
-        for r in cutlass.range_constexpr(cute.size(acc_dP_mn, mode=[0])):
-            dpsum_val = self._get_stat(tLSErdPsum, r, lane_idx, shuffle=self.shuffle_dPsum)
-            for c in cutlass.range(cute.size(acc_dP_mn, mode=[1]), unroll_full=True):
-                acc_dP_mn[r, c] = acc_S_mn[r, c] * (acc_dP_mn[r, c] - dpsum_val)
-        if const_expr(self.score_mod_bwd is not None):
-            score_mod_bwd_fn(acc_dP, acc_S_pre, n_block=n_block)
+        if const_expr(is_sdp_wg):
+            acc_dP_mn = layout_utils.reshape_acc_to_mn(acc_dP, transpose=self.SdP_swapAB)
             for r in cutlass.range_constexpr(cute.size(acc_dP_mn, mode=[0])):
+                dpsum_val = self._get_stat(tLSErdPsum, r, lane_idx, shuffle=self.shuffle_dPsum)
                 for c in cutlass.range(cute.size(acc_dP_mn, mode=[1]), unroll_full=True):
-                    acc_dP_mn[r, c] = (
-                        acc_dP_mn[r, c] if acc_S_mn[r, c] != Float32(0) else Float32(0)
-                    )
-        tdKrdS = utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_dP), self.dtype)
+                    acc_dP_mn[r, c] = acc_S_mn[r, c] * (acc_dP_mn[r, c] - dpsum_val)
+            if const_expr(self.score_mod_bwd is not None):
+                score_mod_bwd_fn(acc_dP, acc_S_pre, n_block=n_block)
+                for r in cutlass.range_constexpr(cute.size(acc_dP_mn, mode=[0])):
+                    for c in cutlass.range(cute.size(acc_dP_mn, mode=[1]), unroll_full=True):
+                        acc_dP_mn[r, c] = (
+                            acc_dP_mn[r, c] if acc_S_mn[r, c] != Float32(0) else Float32(0)
+                        )
+            tdKrdS = utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_dP), self.dtype)
 
-        # R2S for dS: WAR on buffer (n % 2) is safe — its previous reader dQ(n-2) was
-        # retired by the wait_group(0) at the top of iteration n-1, and the barrier of
-        # n-1 orders both warp groups past that point.
-        copy_dS_r2s(tdKrdS, dst_idx=smem_idx_PdS)
+            # R2S for dS: WAR on buffer (n % 2) is safe — its previous reader dQ(n-2) was
+            # retired by the wait_group(0) at the top of iteration n-1, and the barrier of
+            # n-1 orders both warp groups past that point.
+            copy_dS_r2s(tdKrdS, dst_idx=smem_idx_PdS)
         cute.arch.fence_view_async_shared()
-        PdS_barrier.arrive_and_wait()
+        self._sync_mma(PdS_barrier)
 
         # (5) [GEMM 3] dQ[:, wg half] += dS @ K[:, wg half]
         mma_dq_acc_fn(
@@ -2382,8 +2511,9 @@ class FlashAttentionBackwardSm90:
         tdQsdQaccum: Optional[cute.Tensor],
         softmax_scale_log2: Float32,
         softmax_scale: Float32,
-        PdS_barrier: cutlass.pipeline.NamedBarrier,
+        PdS_barrier: pipeline.NamedBarrier,
         is_dQ_wg: cutlass.Constexpr[bool] = True,
+        is_sdp_wg: cutlass.Constexpr[bool] = True,
         mask_fn: Optional[Callable] = None,
         score_mod_fn: Optional[Callable] = None,
         score_mod_bwd_fn: Optional[Callable] = None,
@@ -2403,69 +2533,74 @@ class FlashAttentionBackwardSm90:
         smem_idx_PdS = smem_idx_Q if const_expr(self.PdS_stage > 1) else 0
         # (1) [GEMM 1] S = Q @ K^T
         pipeline_Q.consumer_wait(consumer_state_Q, pipeline_Q.consumer_try_wait(consumer_state_Q))
-        acc_S = mma_qk_fn(A_idx=smem_idx_Q, wg_wait=-1)
-        # If shuffle_LSE, OOB reads are OK since sLSE is already padded
-        tLSErLSE = copy_utils.load_s2r(
-            tLSEsLSE[None, 0 if const_expr(self.alias_stream_slots) else smem_idx_Q]
-        )
+        if const_expr(is_sdp_wg):
+            acc_S = mma_qk_fn(A_idx=smem_idx_Q, wg_wait=-1)
+            # If shuffle_LSE, OOB reads are OK since sLSE is already padded
+            tLSErLSE = copy_utils.load_s2r(
+                tLSEsLSE[None, 0 if const_expr(self.alias_stream_slots) else smem_idx_Q]
+            )
         # (2) [GEMM 2] dP = dO @ V.T
         pipeline_dO.consumer_wait(
             consumer_state_dO_cur, pipeline_dO.consumer_try_wait(consumer_state_dO_cur)
         )
-        acc_dP = mma_dov_fn(A_idx=smem_idx_dO, wg_wait=1)
+        if const_expr(is_sdp_wg):
+            acc_dP = mma_dov_fn(A_idx=smem_idx_dO, wg_wait=1)
 
-        if const_expr(self.score_mod_bwd is not None):
-            acc_S_pre = cute.make_fragment_like(acc_S)
-            cute.autovec_copy(acc_S, acc_S_pre)
+            if const_expr(self.score_mod_bwd is not None):
+                acc_S_pre = cute.make_fragment_like(acc_S)
+                cute.autovec_copy(acc_S, acc_S_pre)
 
-        if const_expr(self.score_mod is not None):
-            score_mod_fn(acc_S, m_block=m_block)
-        elif const_expr(self.prescale_scores):
-            acc_S.store(acc_S.load() * softmax_scale)
+            if const_expr(self.score_mod is not None):
+                score_mod_fn(acc_S, m_block=m_block)
+            elif const_expr(self.prescale_scores):
+                acc_S.store(acc_S.load() * softmax_scale)
 
-        # (3) [Pointwise 1] P = exp(S - LSE)
-        if cutlass.const_expr(mask_fn is not None):
-            mask_fn(acc_S, m_block=m_block)
-        acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S, transpose=self.SdP_swapAB)
-        lane_idx = cute.arch.lane_idx()
-        for r in cutlass.range_constexpr(cute.size(acc_S_mn, mode=[0])):
-            lse_val = self._get_stat(tLSErLSE, r, lane_idx, shuffle=self.shuffle_LSE)
-            for c in cutlass.range(cute.size(acc_S_mn, mode=[1]), unroll_full=True):
-                prob = cute.math.exp2(acc_S_mn[r, c] * softmax_scale_log2 - lse_val, fastmath=True)
-                if const_expr(self.score_mod is not None):
-                    prob = Float32(0.0) if lse_val == Float32.inf else prob
-                acc_S_mn[r, c] = prob
-        tLSErdPsum = copy_utils.load_s2r(
-            tLSEsdPsum[None, 0 if const_expr(self.alias_stream_slots) else smem_idx_dO]
-        )
+            # (3) [Pointwise 1] P = exp(S - LSE)
+            if cutlass.const_expr(mask_fn is not None):
+                mask_fn(acc_S, m_block=m_block)
+            acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S, transpose=self.SdP_swapAB)
+            lane_idx = cute.arch.lane_idx()
+            for r in cutlass.range_constexpr(cute.size(acc_S_mn, mode=[0])):
+                lse_val = self._get_stat(tLSErLSE, r, lane_idx, shuffle=self.shuffle_LSE)
+                for c in cutlass.range(cute.size(acc_S_mn, mode=[1]), unroll_full=True):
+                    prob = cute.math.exp2(
+                        acc_S_mn[r, c] * softmax_scale_log2 - lse_val, fastmath=True
+                    )
+                    if const_expr(self.score_mod is not None):
+                        prob = Float32(0.0) if lse_val == Float32.inf else prob
+                    acc_S_mn[r, c] = prob
+            tLSErdPsum = copy_utils.load_s2r(
+                tLSEsdPsum[None, 0 if const_expr(self.alias_stream_slots) else smem_idx_dO]
+            )
 
-        # Convert P from f32 -> f16
-        tdVrP = utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_S), self.dtype)
-        # R2S for P
-        if const_expr(self.compute_dkv and not self.mma_dkv_is_rs):
-            # sync to ensure P has already been used in the previous iteration before overwriting
-            if const_expr(self.PdS_stage == 1):
-                PdS_barrier.arrive_and_wait()
-            copy_P_r2s(tdVrP, dst_idx=smem_idx_PdS)
+            # Convert P from f32 -> f16
+            tdVrP = utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_S), self.dtype)
+            # R2S for P
+            if const_expr(self.compute_dkv and not self.mma_dkv_is_rs):
+                # sync to ensure P has already been used in the previous iteration before overwriting
+                if const_expr(self.PdS_stage == 1):
+                    self._sync_mma(PdS_barrier)
+                copy_P_r2s(tdVrP, dst_idx=smem_idx_PdS)
 
         # (4) [Pointwise 2] dS = P*(dP-dPsum)
         warpgroup.wait_group(0)
-        acc_dP_mn = layout_utils.reshape_acc_to_mn(acc_dP, transpose=self.SdP_swapAB)
-        for r in cutlass.range_constexpr(cute.size(acc_dP_mn, mode=[0])):
-            dpsum_val = self._get_stat(tLSErdPsum, r, lane_idx, shuffle=self.shuffle_dPsum)
-            for c in cutlass.range(cute.size(acc_dP_mn, mode=[1]), unroll_full=True):
-                acc_dP_mn[r, c] = acc_S_mn[r, c] * (acc_dP_mn[r, c] - dpsum_val)
-
-        if const_expr(self.score_mod_bwd is not None):
-            score_mod_bwd_fn(acc_dP, acc_S_pre, m_block=m_block)
+        if const_expr(is_sdp_wg):
+            acc_dP_mn = layout_utils.reshape_acc_to_mn(acc_dP, transpose=self.SdP_swapAB)
             for r in cutlass.range_constexpr(cute.size(acc_dP_mn, mode=[0])):
+                dpsum_val = self._get_stat(tLSErdPsum, r, lane_idx, shuffle=self.shuffle_dPsum)
                 for c in cutlass.range(cute.size(acc_dP_mn, mode=[1]), unroll_full=True):
-                    acc_dP_mn[r, c] = (
-                        acc_dP_mn[r, c] if acc_S_mn[r, c] != Float32(0) else Float32(0)
-                    )
+                    acc_dP_mn[r, c] = acc_S_mn[r, c] * (acc_dP_mn[r, c] - dpsum_val)
 
-        # Convert dS from f32 -> f16
-        tdKrdS = utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_dP), self.dtype)
+            if const_expr(self.score_mod_bwd is not None):
+                score_mod_bwd_fn(acc_dP, acc_S_pre, m_block=m_block)
+                for r in cutlass.range_constexpr(cute.size(acc_dP_mn, mode=[0])):
+                    for c in cutlass.range(cute.size(acc_dP_mn, mode=[1]), unroll_full=True):
+                        acc_dP_mn[r, c] = (
+                            acc_dP_mn[r, c] if acc_S_mn[r, c] != Float32(0) else Float32(0)
+                        )
+
+            # Convert dS from f32 -> f16
+            tdKrdS = utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_dP), self.dtype)
 
         # If there's double buffering on dS, we don't need to sync here.
         # Otherwise we might have WG1 writing to dS before WG2 is done reading from it during MmadQ.
@@ -2475,16 +2610,16 @@ class FlashAttentionBackwardSm90:
         # (2) dS is already read by the Mma in the previous iteration in case of mma_dkv_is_rs.
         if const_expr(self.fused_dq and (not self.mma_dkv_is_rs or self.PdS_stage == 1)):
             cute.arch.fence_view_async_shared()
-            PdS_barrier.arrive_and_wait()
+            self._sync_mma(PdS_barrier)
 
-        # R2S for dS
-        copy_dS_r2s(tdKrdS, dst_idx=smem_idx_PdS)
+        if const_expr(is_sdp_wg):
+            copy_dS_r2s(tdKrdS, dst_idx=smem_idx_PdS)
 
         if const_expr(not self.fused_dq):
             # Both products retire before the next iteration. Its barrier therefore
             # orders both groups past the previous use of this alternating P/dS slot.
             cute.arch.fence_view_async_shared()
-            PdS_barrier.arrive_and_wait()
+            self._sync_mma(PdS_barrier)
 
         # (5) [GEMM 3] dV += P.T @ dO
         if const_expr(not self.mma_dkv_is_rs):
@@ -2496,7 +2631,7 @@ class FlashAttentionBackwardSm90:
 
         if const_expr(self.fused_dq):
             cute.arch.fence_view_async_shared()
-            PdS_barrier.arrive_and_wait()
+            self._sync_mma(PdS_barrier)
 
         if const_expr(is_dQ_wg):
             # (6) [GEMM 4] dQ = dS @ K
@@ -2530,7 +2665,7 @@ class FlashAttentionBackwardSm90:
             warpgroup.wait_group(0)
             pipeline_Q.consumer_release(consumer_state_Q)
         else:
-            # dQ_single_wg: WG1 skips dQ, only does dV wait + dK
+            # The split dKV pass and the non-dQ group of a fused tile both finish dK here.
             # (7) [GEMM 5] dK += dS.T @ Q
             if const_expr(not self.mma_dkv_is_rs):
                 mma_dsq_fn(
@@ -2568,12 +2703,12 @@ class FlashAttentionBackwardSm90:
         mdK_semaphore: Optional[cute.Tensor] = None,
         mdV_semaphore: Optional[cute.Tensor] = None,
     ):
-        epi_barrier = cutlass.pipeline.NamedBarrier(
+        epi_barrier = pipeline.NamedBarrier(
             barrier_id=int(NamedBarrierBwd.Epilogue), num_threads=self.num_mma_threads
         )
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
-        if const_expr(self.qhead_per_kvhead == 1):
+        if const_expr(self.direct_dkv):
             mdK_cur = seqlen.offset_batch_K(mdK, batch_idx, dim=3, ragged=self.varlen_k)[
                 None, None, head_idx
             ]
@@ -2605,18 +2740,18 @@ class FlashAttentionBackwardSm90:
                 position_independent=True,
             )
             cute.arch.cp_async_bulk_wait_group(1, read=True)
-            epi_barrier.arrive_and_wait()
+            self._sync_mma(epi_barrier)
             copy_dV_r2s(acc_dV, dst_idx=None)
             cute.arch.fence_view_async_shared()
-            epi_barrier.arrive_and_wait()
+            self._sync_mma(epi_barrier)
             if warp_idx == 4:
                 store_dV()
                 cute.arch.cp_async_bulk_commit_group()
             cute.arch.cp_async_bulk_wait_group(1, read=True)
-            epi_barrier.arrive_and_wait()
+            self._sync_mma(epi_barrier)
             copy_dK_r2s(acc_dK, dst_idx=None)
             cute.arch.fence_view_async_shared()
-            epi_barrier.arrive_and_wait()
+            self._sync_mma(epi_barrier)
             if warp_idx == 4:
                 store_dK()
                 cute.arch.cp_async_bulk_commit_group()
@@ -2660,11 +2795,11 @@ class FlashAttentionBackwardSm90:
             cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
             if const_expr(deterministic_KV):
                 barrier.wait_eq(mdK_semaphore_cur.iterator, tidx, 0, lock_value)
-            epi_barrier.arrive_and_wait()
+            self._sync_mma(epi_barrier)
             tdKrdKaccum_flat = cute.make_tensor(acc_dK.iterator, tdKsdKaccum.shape)
             cute.autovec_copy(tdKrdKaccum_flat, tdKsdKaccum)
             cute.arch.fence_view_async_shared()
-            epi_barrier.arrive_and_wait()
+            self._sync_mma(epi_barrier)
             if warp_idx == 4:
                 with cute.arch.elect_one():
                     for wg_idx in cutlass.range_constexpr(self.num_wg_mma):
@@ -2679,11 +2814,11 @@ class FlashAttentionBackwardSm90:
             if const_expr(deterministic_KV):
                 barrier.arrive_inc(mdK_semaphore_cur.iterator, tidx, 0, 1)
                 barrier.wait_eq(mdV_semaphore_cur.iterator, tidx, 0, lock_value)
-            epi_barrier.arrive_and_wait()
+            self._sync_mma(epi_barrier)
             tdVrdVaccum_flat = cute.make_tensor(acc_dV.iterator, tdVsdVaccum.shape)
             cute.autovec_copy(tdVrdVaccum_flat, tdVsdVaccum)
             cute.arch.fence_view_async_shared()
-            epi_barrier.arrive_and_wait()
+            self._sync_mma(epi_barrier)
             if warp_idx == 4:
                 with cute.arch.elect_one():
                     for wg_idx in cutlass.range_constexpr(self.num_wg_mma):
@@ -2900,6 +3035,8 @@ class FlashAttentionBackwardSm90Split:
         tensormap_workspace: Optional[cute.Tensor] = None,
         stream: cuda.CUstream = None,
     ):
+        # Direct grouped outputs have final layout, not the usual GQA scratch
+        # layout. The dQ owner needs neither buffer.
         self.dq_kernel(
             mQ,
             mK,
@@ -2908,8 +3045,8 @@ class FlashAttentionBackwardSm90Split:
             mLSE,
             mdPsum,
             mdQ,
-            mdK,
-            mdV,
+            None if const_expr(self.dkv_kernel.head_loop) else mdK,
+            None if const_expr(self.dkv_kernel.head_loop) else mdV,
             softmax_scale,
             mCuSeqlensQ,
             mCuSeqlensK,
