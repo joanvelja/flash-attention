@@ -1229,17 +1229,17 @@ class FlashAttentionBackwardSm90:
                 # Wait for bwd preprocess to finish writing LSE and dPsum
                 cute.arch.griddepcontrol_wait()
                 load_LSE(m_block_min, producer_state=producer_state_Q)
-                producer_state_dO_cur = (
+                first_dO_state = (
                     producer_state_dO
                     if const_expr(self.alias_stream_slots or self.Q_stage != self.dO_stage)
                     else producer_state_Q
                 )
                 pipeline_dO.producer_acquire(
-                    producer_state_dO_cur, extra_tx_count=self.tma_copy_bytes["V"]
+                    first_dO_state, extra_tx_count=self.tma_copy_bytes["V"]
                 )
-                load_V(tma_bar_ptr=pipeline_dO.producer_get_barrier(producer_state_dO_cur))
-                load_dO(m_block_min, producer_state=producer_state_dO_cur)
-                load_dPsum(m_block_min, producer_state=producer_state_dO_cur)
+                load_V(tma_bar_ptr=pipeline_dO.producer_get_barrier(first_dO_state))
+                load_dO(m_block_min, producer_state=first_dO_state)
+                load_dPsum(m_block_min, producer_state=first_dO_state)
                 producer_state_Q.advance()
                 producer_state_dO.advance()
                 m_block_start += 1
