@@ -2431,6 +2431,11 @@ def _get_bwd_inputs(
         requested_tile_n=utils._get_bwd_tile_n_override(),
         requested_pack_gqa=utils._get_bwd_pack_gqa_override(),
         requested_head_loop=utils._get_bwd_head_loop_override(),
+        requested_single_wg_sdp=(
+            arch // 10 == 9
+            and fields["head_dim"] == fields["head_dim_v"] == 512
+            and utils._get_sm90_hd512_single_wg_sdp()
+        ),
         disable_2cta=utils._get_disable_2cta_default(),
     )
     if bwd_selection_reads_num_sms(inputs):
@@ -3143,6 +3148,7 @@ def _flash_attn_bwd(
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 dQ_single_wg=config.dQ_single_wg,
+                single_wg_sdp=config.single_wg_sdp,
                 prefix_idx=bwd_prefix_idx,
                 prescale_scores=prescale_scores,
                 spt=config.spt,
