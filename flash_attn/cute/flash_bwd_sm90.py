@@ -112,7 +112,6 @@ class FlashAttentionBackwardSm90:
         split_mode: Optional[str] = None,
         head_loop: bool = False,
         single_wg_sdp: bool = False,
-        Q_in_regs: bool = False,
         hdim_multiple_of: int,
         spt: bool,
         registers: Sm90BwdRegisters,
@@ -160,11 +159,8 @@ class FlashAttentionBackwardSm90:
         self.heads_per_tile = qhead_per_kvhead if head_loop else 1
         self.direct_dkv = self.heads_per_tile == qhead_per_kvhead
         # Score ownership is independent of the dQ/dK/dV feature partitions.
-        # Only the dKV pass uses Q as the register operand of the swapped dK GEMM.
         assert not single_wg_sdp or split_mode is not None
-        assert not Q_in_regs or split_mode == "dkv"
         self.single_wg_sdp = single_wg_sdp
-        self.Q_in_regs = Q_in_regs
         self.num_wg_SdP = 1 if single_wg_sdp else self.num_wg_mma
         self.score_columns = tile_n // (self.num_wg_SdP // AtomLayoutMSdP)
         if split_mode is not None:
@@ -388,17 +384,18 @@ class FlashAttentionBackwardSm90:
             sm90_utils_basic.make_trivial_tiled_mma(
                 self.dtype,
                 self.dtype,
-                cute.nvgpu.OperandMajorMode.K if in_regs else cute.nvgpu.OperandMajorMode.MN,
+                cute.nvgpu.OperandMajorMode.MN
+                if not self.mma_dkv_is_rs
+                else cute.nvgpu.OperandMajorMode.K,
                 cute.nvgpu.OperandMajorMode.MN,
                 Float32,
                 atom_layout_mnk=maybe_swap_mn(atom_layout_dKV, self.dKV_swapAB),
                 tiler_mn=(64, tiler_mn_d[1] if not self.dKV_swapAB else tiler_mn_d[0]),
-                a_source=warpgroup.OperandSource.RMEM if in_regs else warpgroup.OperandSource.SMEM,
+                a_source=warpgroup.OperandSource.RMEM
+                if self.mma_dkv_is_rs
+                else warpgroup.OperandSource.SMEM,
             )
-            for tiler_mn_d, in_regs in (
-                (tiler_mn_dK, self.Q_in_regs or self.mma_dkv_is_rs),
-                (tiler_mn_dV, self.mma_dkv_is_rs),
-            )
+            for tiler_mn_d in (tiler_mn_dK, tiler_mn_dV)
         ]
         # dQ = dS @ K
         assert self.num_wg_dQ % self.AtomLayoutMdQ == 0
@@ -1901,7 +1898,6 @@ class FlashAttentionBackwardSm90:
         acc_dK = None
         mma_pdo_fn = None
         mma_dsq_fn = None
-        copy_Q_s2r = None
         sdSt = layout_utils.transpose_view(sdS)
         if const_expr(self.compute_dkv):
             shape_mnk_dV = (self.tile_n, self.tile_hdimv, self.tile_m)
@@ -1920,19 +1916,6 @@ class FlashAttentionBackwardSm90:
             acc_dK, tdKrdSt, tdKrQt = sm90_utils.partition_fragment_ABC(
                 wg_mma_dK, shape_mnk_dK, sdSt, sQt, swap_AB=self.dKV_swapAB
             )
-            if const_expr(self.Q_in_regs):
-                # The physical product is Q.T @ dS. LDSM.T maps the transposed
-                # view of each group's Q features into its WGMMA A registers.
-                q_copy = cute.make_tiled_copy_A(
-                    copy_utils.get_smem_load_atom(self.dtype, transpose=True), tiled_mma_dK
-                )
-                q_thr = q_copy.get_slice(tidx)
-                q_src = q_thr.partition_S(sQt)
-                q_dst = q_thr.retile(tdKrQt)
-
-                def copy_Q_s2r(stage):
-                    cute.copy(q_copy, q_src[None, None, None, stage], q_dst)
-
             if const_expr(not self.mma_dkv_is_rs):
                 mma_dsq_fn = partial(
                     gemm_w_idx, tiled_mma_dK, acc_dK, tdKrdSt, tdKrQt, swap_AB=self.dKV_swapAB
@@ -2022,7 +2005,6 @@ class FlashAttentionBackwardSm90:
             mma_dov_fn=mma_dov_fn,
             mma_pdo_fn=mma_pdo_fn,
             mma_dsq_fn=mma_dsq_fn,
-            copy_Q_s2r=copy_Q_s2r,
             mma_dsk_fn=mma_dsk_fn,
             copy_P_r2s=copy_P_r2s,
             copy_dS_r2s=copy_dS_r2s,
@@ -2517,7 +2499,6 @@ class FlashAttentionBackwardSm90:
         mma_dov_fn: Callable,
         mma_pdo_fn: Callable,
         mma_dsq_fn: Callable,
-        copy_Q_s2r: Optional[Callable],
         mma_dsk_fn: Callable,
         copy_P_r2s: Optional[Callable],
         copy_dS_r2s: Callable,
@@ -2556,8 +2537,6 @@ class FlashAttentionBackwardSm90:
             tLSErLSE = copy_utils.load_s2r(
                 tLSEsLSE[None, 0 if const_expr(self.alias_stream_slots) else smem_idx_Q]
             )
-        if const_expr(self.Q_in_regs):
-            copy_Q_s2r(smem_idx_Q)
         # (2) [GEMM 2] dP = dO @ V.T
         pipeline_dO.consumer_wait(
             consumer_state_dO_cur, pipeline_dO.consumer_try_wait(consumer_state_dO_cur)
@@ -2603,10 +2582,6 @@ class FlashAttentionBackwardSm90:
 
         # (4) [Pointwise 2] dS = P*(dP-dPsum)
         warpgroup.wait_group(0)
-        if const_expr(self.Q_in_regs):
-            # Score reads have retired and each group holds its own Q fragment.
-            # The next dO can now reuse this physical slot while dK runs.
-            pipeline_Q.consumer_release(consumer_state_Q)
         if const_expr(is_sdp_wg):
             acc_dP_mn = layout_utils.reshape_acc_to_mn(acc_dP, transpose=self.SdP_swapAB)
             for r in cutlass.range_constexpr(cute.size(acc_dP_mn, mode=[0])):
@@ -2692,17 +2667,13 @@ class FlashAttentionBackwardSm90:
             # (7) [GEMM 5] dK += dS.T @ Q
             if const_expr(not self.mma_dkv_is_rs):
                 mma_dsq_fn(
-                    A_idx=smem_idx_PdS,
-                    B_idx=None if const_expr(self.Q_in_regs) else smem_idx_Q,
-                    zero_init=not dKV_accumulate,
-                    wg_wait=1,
+                    A_idx=smem_idx_PdS, B_idx=smem_idx_Q, zero_init=not dKV_accumulate, wg_wait=1
                 )
             else:
                 mma_dsq_fn(tCrA=tdKrdS, B_idx=smem_idx_Q, zero_init=not dKV_accumulate, wg_wait=1)
             pipeline_dO.consumer_release(consumer_state_dO_cur)
             warpgroup.wait_group(0)
-            if const_expr(not self.Q_in_regs):
-                pipeline_Q.consumer_release(consumer_state_Q)
+            pipeline_Q.consumer_release(consumer_state_Q)
 
         consumer_state_Q.advance()
         consumer_state_dO.advance()

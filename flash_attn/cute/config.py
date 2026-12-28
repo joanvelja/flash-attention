@@ -3198,10 +3198,6 @@ class Sm90BwdRegisters:
     producer: int
 
 
-_SM90_BWD_EVEN = Sm90BwdRegisters(mma=240, mma_no_dq=240, producer=24)
-_SM90_BWD_ASYMMETRIC = Sm90BwdRegisters(mma=256, mma_no_dq=224, producer=24)
-
-
 @dataclass(frozen=True)
 class Sm100BwdRegisters:
     """Per-thread setmaxnreg targets for the SM100/SM110 backward warp roles.
@@ -3262,26 +3258,13 @@ class BwdConfig:
     head_loop: bool
     fold_LSE_dPsum: bool
     registers: BwdRegisters
-    # Independent SM90 split-backward options. Both passes can share the score
-    # tile across warp groups. Only dKV consumes register-sourced Q for dK.
+    # One warp group produces S and dP in each SM90 D512 backward pass.
     single_wg_sdp: bool = False
-    Q_in_regs: bool = False
 
     def __post_init__(self):
         # Reject e.g. 1 before a cached config can alias True in Python.
-        if type(self.single_wg_sdp) is not bool or type(self.Q_in_regs) is not bool:
-            raise ValueError("single_wg_sdp and Q_in_regs must be booleans")
-
-    @property
-    def sm90_dkv_registers(self) -> Sm90BwdRegisters:
-        """Lend 16 registers to the score owner when both groups also hold Q.
-
-        Preserve explicit nondefault budgets and leave dQ's allocation unchanged.
-        """
-        assert isinstance(self.registers, Sm90BwdRegisters)
-        if self.single_wg_sdp and self.Q_in_regs and self.registers == _SM90_BWD_EVEN:
-            return _SM90_BWD_ASYMMETRIC
-        return self.registers
+        if type(self.single_wg_sdp) is not bool:
+            raise ValueError("single_wg_sdp must be a boolean")
 
     @property
     def pack_gqa(self) -> bool:
@@ -3348,7 +3331,6 @@ class BwdHeuristicInputs(NamedTuple):
     requested_head_loop: bool | None = None
     disable_2cta: bool = False
     requested_single_wg_sdp: bool = False
-    requested_Q_in_regs: bool = False
 
     @property
     def device_capacity(self) -> int:
@@ -3927,7 +3909,6 @@ def select_sm100_bwd_registers(
 _SM90_ONLY_NEUTRAL_FIELDS = dict(
     num_stages_PdS=1,
     single_wg_sdp=False,
-    Q_in_regs=False,
     SdP_swapAB=False,
     dKV_swapAB=False,
     dQ_swapAB=False,
@@ -4023,7 +4004,6 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                 spt=bwd_spt(inputs),
                 head_loop=inputs.requested_head_loop is True and can_use_sm90_bwd_head_loop(inputs),
                 single_wg_sdp=split and inputs.requested_single_wg_sdp,
-                Q_in_regs=split and inputs.requested_Q_in_regs,
             )
             if inputs.use_block_sparsity and inputs.sparse_block_size_kv is not None:
                 fields = fit_sm90_bwd_tile_to_block_sparsity(
@@ -4034,7 +4014,11 @@ def select_bwd_config(inputs: BwdHeuristicInputs) -> BwdConfig:
                     inputs.sparse_block_size_kv,
                 )
             # Two MMA warp groups; with dQ_single_wg the one without dQ needs fewer registers.
-            registers = _SM90_BWD_ASYMMETRIC if fields["dQ_single_wg"] else _SM90_BWD_EVEN
+            registers = (
+                Sm90BwdRegisters(mma=256, mma_no_dq=224, producer=24)
+                if fields["dQ_single_wg"]
+                else Sm90BwdRegisters(mma=240, mma_no_dq=240, producer=24)
+            )
         case 10 | 11:
             # hdim 256 runs a 64-row KV tile per CTA (NOTE [M=64 accumulator layout] in
             # flash_bwd_sm100.py); the 2CTA decision sees that tile.
@@ -4206,8 +4190,8 @@ def validate_sm90_bwd_mma(config: BwdConfig, inputs: BwdHeuristicInputs) -> None
         for field, expected in required.items():
             if getattr(config, field) != expected:
                 raise ValueError(f"SM90 head_dim=512 split backward requires {field}={expected}")
-    elif config.single_wg_sdp or config.Q_in_regs:
-        raise ValueError("single_wg_sdp and Q_in_regs require SM90 head_dim=512 split backward")
+    elif config.single_wg_sdp:
+        raise ValueError("single_wg_sdp requires SM90 head_dim=512 split backward")
     elif config.num_stages_dO not in (1, Q_stage) or config.num_stages_PdS not in (1, Q_stage):
         raise ValueError(
             f"SM90 backward needs dO and PdS stages of 1 or num_stages_Q={Q_stage}, got "

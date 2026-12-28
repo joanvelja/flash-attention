@@ -404,7 +404,7 @@ def test_backward_head_loop(dtype, g, mode, grouped_dkv):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @maybe_fake_tensor_mode(FAKE)
 def test_backward_score_ownership(dtype, monkeypatch):
-    # Keep one shape across the eight calls. Correct gradients alone would
+    # Keep one shape across the four calls. Correct gradients alone would
     # also pass if a switch accidentally reused the baseline compilation.
     cache = _flash_attn_bwd.compile_cache
     get = cache.get
@@ -412,39 +412,37 @@ def test_backward_score_ownership(dtype, monkeypatch):
 
     def record(key):
         cfg = next(x for x in key if isinstance(x, BwdConfig))
-        assert (cfg.single_wg_sdp, cfg.Q_in_regs, cfg.head_loop) == (single, q_regs, grouped)
+        assert (cfg.single_wg_sdp, cfg.head_loop) == (single, grouped)
         keys.add(key)
         return get(key)
 
     monkeypatch.setattr(cache, "get", record)
     try:
-        for single, q_regs, grouped in itertools.product((False, True), repeat=3):
+        for single, grouped in itertools.product((False, True), repeat=2):
             monkeypatch.setenv("FLASH_ATTENTION_SM90_HD512_SINGLE_WG_SDP", str(int(single)))
-            monkeypatch.setenv("FLASH_ATTENTION_SM90_HD512_Q_IN_REGS", str(int(q_regs)))
             monkeypatch.setenv("FLASH_ATTENTION_BWD_HEAD_LOOP", str(int(grouped)))
             utils._get_bwd_head_loop_override.cache_clear()
             # Odd head ratio, three Q tiles, six KV tiles and deterministic repeats.
             _check_backward(dtype, 3, "causal")
     finally:
         utils._get_bwd_head_loop_override.cache_clear()
-    assert len(keys) == 8
+    assert len(keys) == 4
 
 
 @pytest.fixture
-def shared_scores_and_register_q(monkeypatch):
+def single_score_owner(monkeypatch):
     monkeypatch.setenv("FLASH_ATTENTION_SM90_HD512_SINGLE_WG_SDP", "1")
-    monkeypatch.setenv("FLASH_ATTENTION_SM90_HD512_Q_IN_REGS", "1")
 
 
 @pytest.mark.parametrize("g,mode", [(1, "plain"), (2, "local"), (7, "softcap")])
 @maybe_fake_tensor_mode(FAKE)
-def test_backward_score_ownership_features(g, mode, shared_scores_and_register_q):
+def test_backward_score_ownership_features(g, mode, single_score_owner):
     _check_backward(torch.bfloat16, g, mode)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @maybe_fake_tensor_mode(FAKE)
-def test_backward_score_ownership_head_slice(dtype, shared_scores_and_register_q, grouped_dkv):
+def test_backward_score_ownership_head_slice(dtype, single_score_owner, grouped_dkv):
     # A noncompact ring-attention view, with one-row tails on both axes. At
     # scale one, errors in the saved normalization can dominate the gradients.
     torch.manual_seed(7)
@@ -532,7 +530,7 @@ def test_backward_ragged_head_loop(layout, g, grouped_dkv):
 
 
 @maybe_fake_tensor_mode(FAKE)
-def test_backward_score_ownership_ragged(shared_scores_and_register_q, grouped_dkv):
+def test_backward_score_ownership_ragged(single_score_owner, grouped_dkv):
     _check_backward_ragged(torch.bfloat16, "both", 3)
 
 
@@ -690,7 +688,7 @@ def test_backward_head_loop_indexed_modifiers(grouped_dkv):
 
 
 @maybe_fake_tensor_mode(FAKE)
-def test_backward_score_ownership_indexed_modifiers(shared_scores_and_register_q, grouped_dkv):
+def test_backward_score_ownership_indexed_modifiers(single_score_owner, grouped_dkv):
     _check_packed_indexed_modifiers(kv_heads=2)
 
 
