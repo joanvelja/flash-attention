@@ -11,7 +11,7 @@ even for GQA, with zero global dQaccum buffer or atomic reductions.
 All MMAs use Layout B. Each CTA supplies 64 rows of A and N/2 columns of B.
 - dQ keeps P in registers and only stages dS (16 KiB) in SMEM, investing the
   extra 16 KiB into a 10-slot (80 KiB, h_panel=64) operand ring so K(t+2)
-  prefetches past V^T(t) while S(t+1) and dP(t+1) run one full step ahead in
+  prefetches past K^T(t) while S(t+1) and dP(t+1) run one full step ahead in
   two TMEM score banks ([256, 512)).
 - dKV stages both P and dS (2 x 16 KiB) in SMEM with a 4-stage (64 KiB,
   h_panel=128, N=256) ring, parking each consumer warpgroup's N/4 TMEM columns

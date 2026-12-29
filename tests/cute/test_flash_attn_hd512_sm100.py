@@ -1043,6 +1043,7 @@ def _check_backward(
         (2, 197, 129, "causal"),  # bottom-right alignment leaves 68 empty rows
         (16, 193, 257, "causal"),
         (16, 129, 273, "deterministic"),
+        (6, 129, 641, "deterministic"),  # Wrap both dQ score banks with a one-row K tail.
         (6, 131, 203, "local"),
         (258, 65, 19, "full"),  # unpacked ratio exceeds a 128-row tile
     ],
