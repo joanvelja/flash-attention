@@ -2364,6 +2364,9 @@ class FlashAttentionMLAForward1CtaSm100:
 
                 if const_expr(self.has_qk):
                     pipeline_Q.consumer_wait(consumer_state_Q)
+                    if const_expr(not self.use_tma_QQv):
+                        # cp.async (generic proxy) -> tcgen05 (async proxy) needs a proxy fence
+                        cute.arch.fence_view_async_shared()
                     # Stage Q into TMEM, duplicated across lane halves (the ws M=64 A-operand
                     # layout). No wait is needed between these cp's and the QK mma below:
                     # tcgen05.cp -> tcgen05.mma from the same thread is a PTX-ordered pair.
@@ -2384,6 +2387,8 @@ class FlashAttentionMLAForward1CtaSm100:
                 for _ in cutlass.range_constexpr(self.num_hdimv_splits):
                     pipeline_Qv.consumer_wait(consumer_wait_state_Qv)
                     consumer_wait_state_Qv.advance()
+                if const_expr(not self.use_tma_QQv):
+                    cute.arch.fence_view_async_shared()
 
                 # ==== Prologue ====
                 producer_state_S, consumer_state_V_wait, consumer_state_K = mma_S(
@@ -2590,6 +2595,8 @@ class FlashAttentionMLAForward1CtaSm100:
             # before the two 64 KB V splits, so S accumulation starts during the V TMA
             # tail, and it owns the zero-init of the full S region.
             pipeline_K.consumer_wait(consumer_state_K)
+            if const_expr(self.use_cpasync_load_KV):
+                cute.arch.fence_view_async_shared()
             gemm_QK[stage](
                 tCrA=tSrQ,
                 tCrB=tSrK[None, None, None, consumer_state_K.index],
@@ -2604,6 +2611,8 @@ class FlashAttentionMLAForward1CtaSm100:
         for split in cutlass.range_constexpr(self.num_hdimv_splits):
             v_stage = consumer_state_V_wait.index
             pipeline_V.consumer_wait(consumer_state_V_wait)
+            if const_expr(self.use_cpasync_load_KV):
+                cute.arch.fence_view_async_shared()
             gemm_QvV[stage](
                 tCrA=tSrQv[None, None, None, split],
                 tCrB=tSrV[None, None, None, v_stage],

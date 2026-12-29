@@ -1068,6 +1068,7 @@ def is_2cta_eligible(
     inputs: FwdHeuristicInputs,
     *,
     tile_m: int,
+    tile_n: int,
     q_stage: int,
     num_splits: int,
 ) -> bool:
@@ -1084,7 +1085,8 @@ def is_2cta_eligible(
         and (not inputs.has_cu_seqlens_q or (inputs.is_hdim256 and hd256_2cta_varlen_ok(inputs)))
         and not inputs.has_seqused_q
         and not inputs.use_block_sparsity
-        and inputs.page_size in (None, 128)
+        # Only the TMA loader partitions K/V across the two CTAs.
+        and (inputs.page_size is None or inputs.page_size == tile_n == 128)
         and (inputs.packed_max_seqlen_q > q_stage * tile_m or hd256_decode_2cta)
         and (tile_m % inputs.qhead_per_kvhead == 0 or not inputs.pack_gqa)
         and (
@@ -2162,12 +2164,19 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     # no split for short KV or DV512. A requested split count may change here.
     if is_sm100_family and inputs.head_dim != inputs.head_dim_v and num_splits > 1:
         if num_n_blocks >= 64 and inputs.head_dim_v != 512:
-            tile_n = 64
-            num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
+            split_n_blocks = ceil_div(seqlen_k_loaded, 64)
             max_splits = _cap_splits_for_partial_mem(128, inputs)
             num_splits = num_splits_heuristic(
-                total_mblocks, inputs.num_sms, num_n_blocks, max_splits
+                total_mblocks, inputs.num_sms, split_n_blocks, max_splits
             )
+            # With no partial outputs, keep the original page-wide TMA tile if it fits.
+            keep_tma = (
+                num_splits == 1
+                and inputs.page_size == tile_n == 128
+                and (inputs.seqlen_k_per_split is None or inputs.seqlen_k_per_split % tile_n == 0)
+            )
+            if not keep_tma:
+                tile_n, num_n_blocks = 64, split_n_blocks
         else:
             num_splits = 1
     if inputs.requested_num_splits is None and num_splits > 1:
@@ -2177,7 +2186,9 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     use_2cta_instrs = (
         is_sm100_family
         and not inputs.disable_2cta
-        and is_2cta_eligible(inputs, tile_m=tile_m, q_stage=q_stage, num_splits=num_splits)
+        and is_2cta_eligible(
+            inputs, tile_m=tile_m, tile_n=tile_n, q_stage=q_stage, num_splits=num_splits
+        )
     )
 
     tuned = select_tuned_sm100_overrides(
@@ -2672,6 +2683,7 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
     if config.use_2cta_instrs and not is_2cta_eligible(
         inputs,
         tile_m=config.tile_m,
+        tile_n=config.tile_n,
         q_stage=config.q_stage,
         num_splits=config.num_splits,
     ):

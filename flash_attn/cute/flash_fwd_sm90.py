@@ -1239,6 +1239,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             q_loaded = const_expr(self.use_block_sparsity) or n_block_min < n_block_max
             if q_loaded:
                 pipeline_q.consumer_wait_w_index_phase(0, q_consumer_phase)
+                if const_expr(not self.use_tma_Q):
+                    # cp.async (generic proxy) -> WGMMA (async proxy) needs a proxy fence
+                    cute.arch.fence_view_async_shared()
                 q_consumer_phase ^= 1
             O_should_accumulate = False
             if not q_loaded:
@@ -1434,6 +1437,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         """Processes the first half block when using intra-warpgroup-overlap"""
 
         pipeline_k.consumer_wait(kv_consumer_state, pipeline_k.consumer_try_wait(kv_consumer_state))
+        if const_expr(not self.use_tma_KV):
+            cute.arch.fence_view_async_shared()
         if const_expr(is_score_owner):
             acc_S = mma_qk_fn(B_idx=kv_consumer_state.index, wg_wait=0)
         pipeline_k.consumer_release(kv_consumer_state)
@@ -1492,6 +1497,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             softmax.rescale_O(acc_O, scores_scale)
 
         pipeline_v.consumer_wait(kv_consumer_state, pipeline_v.consumer_try_wait(kv_consumer_state))
+        if const_expr(not self.use_tma_KV):
+            cute.arch.fence_view_async_shared()
         mma_pv_fn(B_idx=kv_consumer_state.index, zero_init=zero_init, wg_wait=0)
         if const_expr(self.cta_score_publication):
             # Both consumers must finish reading the last scale before finalization.
@@ -1527,6 +1534,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         check_inf: cutlass.Constexpr = True,
     ):
         pipeline_k.consumer_wait(smem_pipe_read, pipeline_k.consumer_try_wait(smem_pipe_read))
+        if const_expr(not self.use_tma_KV):
+            cute.arch.fence_view_async_shared()
         # S = Q @ K.T
         acc_S = mma_qk_fn(B_idx=smem_pipe_read.index, wg_wait=-1)
         self.warp_scheduler_barrier_arrive()
@@ -1563,6 +1572,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             cute.arch.fence_view_async_shared()
             cute.arch.sync_warp()  # Only need syncwarp since each warp is using its own P values for MmaPV
         pipeline_v.consumer_wait(smem_pipe_read, pipeline_v.consumer_try_wait(smem_pipe_read))
+        if const_expr(not self.use_tma_KV):
+            cute.arch.fence_view_async_shared()
         self.warp_scheduler_barrier_sync()
         # O += P @ V
         mma_pv_fn(B_idx=smem_pipe_read.index, wg_wait=0)
@@ -1595,6 +1606,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         smem_pipe_read_v = smem_pipe_read.clone()
         smem_pipe_read.advance()
         pipeline_k.consumer_wait(smem_pipe_read, pipeline_k.consumer_try_wait(smem_pipe_read))
+        if const_expr(not self.use_tma_KV):
+            cute.arch.fence_view_async_shared()
         self.warp_scheduler_barrier_sync()
         # S = Q @ K.T
         if const_expr(is_score_owner):
@@ -1603,6 +1616,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         if const_expr(self.rescale_O_before_gemm):
             softmax.rescale_O(acc_O, scores_scale)
         pipeline_v.consumer_wait(smem_pipe_read_v, pipeline_v.consumer_try_wait(smem_pipe_read_v))
+        if const_expr(not self.use_tma_KV):
+            cute.arch.fence_view_async_shared()
         # O += P @ V
         mma_pv_fn(B_idx=smem_pipe_read_v.index, wg_wait=-1)
         self.warp_scheduler_barrier_arrive()
