@@ -239,6 +239,14 @@ def test_pack_gqa_resolves_before_dependent_policy(changes, pack_gqa, expected):
         ({"dtype": "torch.float16", "max_seqlen_q": 256, **_HD128}, {"use_2cta_instrs": False}),
         ({"dtype": "torch.float16", "max_seqlen_q": 257, **_HD128}, {"use_2cta_instrs": True}),
         ({"requested_num_splits": 4, **_HD128}, {"num_splits": 4, "use_2cta_instrs": False}),
+        # A short subpage stream keeps TMA without pairing. A longer one reuses the ring.
+        ({**_HD128, "page_size": 192, "requested_tile_n": 64, "max_seqlen_k": 256},
+         {"use_2cta_instrs": False}),
+        ({**_HD128, "page_size": 256, "max_seqlen_k": 4096},
+         {"use_2cta_instrs": True, "registers": Sm100Registers(192, 80, 48)}),
+        # The uneven D192 single-CTA layout would require N divisible by 32.
+        ({**_HD192, "page_size": 224, "requested_tile_n": 112, "max_seqlen_k": 193},
+         {"use_2cta_instrs": True}),
         # A fixed extent can keep N=64 even when the split count drops to one.
         ({**_HD192, "page_size": 128, "max_seqlen_k": 8192, "total_k": 16384,
           "requested_num_splits": 2, "seqlen_k_per_split": 8256},

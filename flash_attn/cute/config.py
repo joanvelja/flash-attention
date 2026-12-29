@@ -728,13 +728,25 @@ def sm100_kv_tiles_per_page(page_size: int | None, tile_n: int) -> int | None:
     return tiles if tail == 0 else 0
 
 
+def _sm100_subpage_prefill(inputs: FwdHeuristicInputs, tile_n: int) -> bool:
+    """Subpage TMA policy for the BF16 D128 kernel family measured on B200."""
+    return (
+        inputs.device_arch == 100
+        and inputs.dtype == "torch.bfloat16"
+        and inputs.head_dim_padded == inputs.head_dim_v_padded == 128
+        and (sm100_kv_tiles_per_page(inputs.page_size, tile_n) or 0) > 1
+    )
+
+
 def select_sm100_registers(
     inputs: FwdHeuristicInputs, *, tile_n: int, q_stage: int, use_2cta_instrs: bool
 ) -> Sm100Registers:
     head_dim_padded = inputs.head_dim_padded
     paged_kv_non_tma = sm100_kv_tiles_per_page(inputs.page_size, tile_n) == 0
+    # On B200, subpage TMA was faster with the single-CTA correction budget
+    # even for paired MMA. Keep the paired exp2 policy independent.
     key = (
-        use_2cta_instrs,
+        use_2cta_instrs and not _sm100_subpage_prefill(inputs, tile_n),
         inputs.causal,
         head_dim_padded,
         sm100_is_sm103_family(inputs.device_arch),
@@ -2297,6 +2309,10 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         sm_stats_cross_stage=select_sm_stats_cross_stage(inputs, use_s_ping_pong=use_s_ping_pong),
         **select_sm107_pv_schedule(inputs),
     )
+    # K and V each occupy one pipeline slot. Use one ring of work per query
+    # tile as a heuristic for when pairing costs more than sharing K and V saves.
+    if use_2cta_instrs and 2 * num_n_blocks <= kv_stage and _sm100_subpage_prefill(inputs, tile_n):
+        return derive_fwd_config(config, inputs, use_2cta_instrs=False)
     validate_fwd_config(config, inputs)
     return config
 
