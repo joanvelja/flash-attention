@@ -136,6 +136,15 @@ def _get_max_splitkv_partial_bytes_override(default: int) -> Optional[int]:
     )
 
 
+def _get_sm90_hd512_single_wg_sdp() -> bool:
+    """Opt into a single score owner for SM90 D512 split backward."""
+    name = "FLASH_ATTENTION_SM90_HD512_SINGLE_WG_SDP"
+    value = os.getenv(name, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
 # The backward env knobs below are read once per process (the backward builds its selection
 # inputs on every call); code that changes one at runtime calls its cache_clear().
 
@@ -161,8 +170,8 @@ def _get_bwd_pack_gqa_override() -> Optional[int]:
 
 @cache
 def _get_bwd_head_loop_override() -> Optional[bool]:
-    """FLASH_ATTENTION_BWD_HEAD_LOOP=0/1 forces the SM100 hdim 256 backward head loop (one tile
-    per KV head over its query-head groups) off / on; unset or "auto" leaves it to the chooser."""
+    """FLASH_ATTENTION_BWD_HEAD_LOOP=0/1 forces the SM100 hdim 256 head loop off / on.
+    On SM90 hdim 512 GQA, only 1 opts into the single-writer dKV head loop."""
     value = _env_choice("FLASH_ATTENTION_BWD_HEAD_LOOP", (0, 1))
     return None if value is None else value == 1
 
