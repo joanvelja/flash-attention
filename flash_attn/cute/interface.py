@@ -810,8 +810,9 @@ def _flash_attn_fwd(
             scheduler_metadata, seqlen_k_per_split,
         )) or softcap not in (None, 0.0):
             raise NotImplementedError("BF16 Q/K with E4M3 V supports unit-scale causal or local attention")
-        if tile_mn is None:
-            tile_mn = (64, 64)
+        if tile_mn not in (None, (64, 64)):
+            raise NotImplementedError("BF16 Q/K with E4M3 V requires 64x64 tiles")
+        tile_mn = (64, 64)
     else:
         input_tensors = {"q": q, "k": k, "v": v, "qv": qv}
         present = {name: t for name, t in input_tensors.items() if t is not None}
