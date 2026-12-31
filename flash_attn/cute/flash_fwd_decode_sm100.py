@@ -313,11 +313,12 @@ class _SwapABCore:
             mbar_p: cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages_p]
             mbar_o: cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages_o]
             tmem_holding_buf: Int32
-            # Per-head running max for softmax/correction; split stats later publish 1/L here.
+            # The running maximum stays live through the last softmax reads.
             sRowMax: cute.struct.Align[cute.struct.MemRange[Float32, tile_hq_mma], 128]
-            # Per-warp row sums from the correction WG for the split statistics.
+            # Return 1/L through the row-sum storage. The correction load spans
+            # tile_hq_mma floats, even with just one head and four warp sums.
             sRowSumWarp: cute.struct.Align[
-                cute.struct.MemRange[Float32, WARPS_PER_WG * self.tile_hq], 128
+                cute.struct.MemRange[Float32, max(tile_hq_mma, WARPS_PER_WG * self.tile_hq)], 128
             ]
             sP: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sP_layout)], 1024]
             sQ: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sQ_layout)], 1024]
@@ -1006,6 +1007,7 @@ class _SwapABCore:
         assert vec_layout.shape == ((tile_hq, 1), 1, tile_hq_mma // tile_hq)
 
         sRowMax = storage.sRowMax.get_tensor(vec_layout)
+        sInvSum = storage.sRowSumWarp.get_tensor(vec_layout)
         sRowSumWarp = storage.sRowSumWarp.get_tensor(
             cute.make_layout(shape=(WARPS_PER_WG, tile_hq), stride=(tile_hq, 1))
         )
@@ -1821,9 +1823,9 @@ class _SwapABCore:
                     sRowSumWarp[wg_warp_idx, gi] = row_sum_final[gi]
             bar_sum_done.arrive_and_wait_unaligned()
 
-            # StatsReady publishes 1/L after the final max and four warp sums are consumed.
-            bar_stats_ready.arrive_and_wait()
-            cute.autovec_copy(sRowMax, tLrL)
+            # StatsReady publishes the reciprocals independently of sRowMax.
+            bar_stats_ready.arrive_and_wait_unaligned()
+            cute.autovec_copy(sInvSum, tLrL)
 
             o_slot_shape = (*vec_layout.shape, num_d_tiles, self.num_stages_o)
             o_slot_stride = (
@@ -1919,7 +1921,9 @@ class _SwapABCore:
             inv_sum = Float32(0.0)
             if row_sum > Float32(0.0):
                 inv_sum = cute.arch.rcp_approx(row_sum)
-            sRowMax[lane_idx] = inv_sum
+            # Lane h alone reads the four sums for head h. Its first slot can
+            # be reused immediately without overwriting another lane's input.
+            sRowSumWarp[0, lane_idx] = inv_sum
             if cutlass.const_expr(mLSE_partial is not None):
                 if lane_idx < mLSE_partial.shape[1]:
                     lse = -Float32.inf
@@ -1937,7 +1941,7 @@ class _SwapABCore:
         # harmless only because each CTA runs one tile and exits. A persistent version must
         # balance them.
         if not is_empty_split:
-            bar_stats_ready.arrive()
+            bar_stats_ready.arrive_and_wait_unaligned()
 
 
 class FlashAttentionForwardSm100SwapAB:
