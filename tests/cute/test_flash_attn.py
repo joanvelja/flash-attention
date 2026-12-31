@@ -3694,8 +3694,14 @@ def test_flash_attn_kvcache_fp8_mma_v_layout_sm90():
 @pytest.mark.skipif(not IS_SM90, reason="BF16 Q/K with an E4M3 V cache is SM90-only")
 @pytest.mark.parametrize(
     "d,page,group,splits,left",
-    [(256, 16, 3, 1, 95), (256, 32, 4, 7, None), (512, 64, 1, 1, None),
-     (512, 128, 4, 1, None), (512, 128, 4, 7, 95)],
+    [
+        (256, 16, 3, 1, 95),
+        (256, 32, 4, 7, None),
+        (256, 64, 2, 0, 1023),
+        (512, 64, 1, 1, None),
+        (512, 128, 4, 1, None),
+        (512, 128, 4, 7, 95),
+    ],
 )
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_flash_attn_sm90_mixed_v(d, page, group, splits, left):
@@ -3708,7 +3714,7 @@ def test_flash_attn_sm90_mixed_v(d, page, group, splits, left):
     k, v = pool.select(1, 0).split((2 * d, d), dim=-1)
     k, v = k.view(torch.bfloat16), v.view(torch.float8_e4m3fn)
     table = torch.arange(pages - 1, -1, -1, dtype=torch.int32, device="cuda").unsqueeze(0)
-    start = 0 if left is None else n - 1 - left
+    start = 0 if left is None else max(0, n - 1 - left)
     if not is_fake_mode():
         # Adjacent keys 1 and 1 + 1/128 would both round to 1 in E4M3.
         pos = table[0, :, None] * page + torch.arange(page, device="cuda")
