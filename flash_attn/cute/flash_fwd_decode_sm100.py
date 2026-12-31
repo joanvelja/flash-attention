@@ -1035,6 +1035,7 @@ class _SwapABCore:
         bar_sum_empty = NamedBarrier(int(B.SumEmptyWG1), 2 * WG_SIZE)
         bar_max_done = NamedBarrier(int(B.MaxDone), WG_SIZE + WARP_SIZE)
         bar_stats_ready = NamedBarrier(int(B.StatsReady), WG_SIZE + WARP_SIZE)
+        # Correction and the statistics warp rendezvous at different instruction sites.
         bar_sum_done = NamedBarrier(int(B.SumDone), WG_SIZE + WARP_SIZE)
         bar_qk_issued = NamedBarrier(int(B.QKIssued), 2 * WARP_SIZE)
         bar_pv_issued = NamedBarrier(int(B.PVIssued), 2 * WARP_SIZE)
@@ -1047,6 +1048,9 @@ class _SwapABCore:
             with cute.arch.elect_one():
                 cute.arch.mbarrier_init(mbar_q_full, 1)
                 cute.arch.mbarrier_init_fence()
+            # Publish the Q barrier to the warp before the elected transaction arrival.
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive_and_expect_tx(mbar_q_full, q_tx_bytes)
             # Q: all query heads of this KV head, loaded once, one 64-dim chunk per stage. Only
             # warp 3 initializes and produces this barrier, so the load starts before the
@@ -1136,7 +1140,7 @@ class _SwapABCore:
                 bar_max_done.arrive()
                 if lane_idx < tile_hq:
                     sRowSumWarp[wg_warp_idx, lane_idx] = Float32(0.0)
-                bar_sum_done.arrive()
+                bar_sum_done.arrive_and_wait_unaligned()
             for o_idx in cutlass.range(thread_id, hdim_v * tile_hq, self.num_wg * WG_SIZE):
                 head = o_idx // hdim_v
                 if head < qhead_per_kvhead and q_row < num_q_rows:
@@ -1815,7 +1819,7 @@ class _SwapABCore:
                 row_sum_final[gi] = cute.arch.warp_reduction_sum(row_sum_final[gi])
                 if lane_idx == 0:
                     sRowSumWarp[wg_warp_idx, gi] = row_sum_final[gi]
-            bar_sum_done.arrive()
+            bar_sum_done.arrive_and_wait_unaligned()
 
             # StatsReady publishes 1/L after the final max and four warp sums are consumed.
             bar_stats_ready.arrive_and_wait()
@@ -1907,7 +1911,7 @@ class _SwapABCore:
         if lane_owns_head:
             row_max_lane = sRowMax[lane_idx]
 
-        bar_sum_done.arrive_and_wait()
+        bar_sum_done.arrive_and_wait_unaligned()
         if lane_owns_head:
             row_sum_w01 = sRowSumWarp[0, lane_idx] + sRowSumWarp[1, lane_idx]
             row_sum_w23 = sRowSumWarp[2, lane_idx] + sRowSumWarp[3, lane_idx]
