@@ -603,6 +603,11 @@ def _compute_blocks_to_batch(cu_total_blocks, num_blocks, device, *, compile_onl
 _compute_blocks_to_batch.compile_cache = get_jit_cache("blocks_to_batch")
 
 
+def supports_sm90_mixed_v(head_dim: int, page_size: int) -> bool:
+    """Page geometry for the SM90 BF16 Q/K, unit-scale E4M3 V producer."""
+    return head_dim in (256, 512) and (page_size in (16, 32) or (page_size > 0 and page_size % 64 == 0))
+
+
 def _flash_attn_fwd(
     q: Optional[torch.Tensor],
     k: Optional[torch.Tensor],
@@ -676,6 +681,9 @@ def _flash_attn_fwd(
             dequant = out_fp8 * output_scale. SM100/SM110 only.
         compile_only: If True, compile the selected kernel and return without
             launching it.
+        On SM90, paged BF16 Q/K with unit-scale E4M3 V selects BF16 QK and
+        FP16 PV. This inference path requires cu_seqlens_q and seqused_k, equal
+        dimensions 256 or 512, and a page size of 16, 32, or a multiple of 64.
         fp8_kv_dequant: SM90 only. fp16/bf16 Q with paged E4M3 K/V, head_dim 512,
             page_size 64. Q is split into two E4M3 terms at a fixed scale of 1, so
             the caller must keep |q| <= 448: above 448 the error grows about 10x,
@@ -756,6 +764,10 @@ def _flash_attn_fwd(
     assert v.dtype in [torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2], (
         "inputs must be float16, bfloat16, fp8 e4m3fn, or fp8 e5m2"
     )
+    mixed_v = (
+        q is not None and k is not None and qv is None
+        and q.dtype == k.dtype == torch.bfloat16 and v.dtype == torch.float8_e4m3fn
+    )
     if fp8_kv_dequant:
         # SM90 FP8 MMA: E4M3 Q pairs and K/V; WGMMA sums below FP32 (PTX 9.7.16.5.2).
         assert q is not None and qv is None, (
@@ -782,6 +794,25 @@ def _flash_attn_fwd(
             raise NotImplementedError(
                 "FA4 SM90 FP8 MMA requires intra_wg_overlap=True"
             )
+    elif mixed_v:
+        if (
+            page_table is None or cu_seqlens_q is None or seqused_q is not None
+            or seqused_k is None or head_dim != head_dim_v
+            or not supports_sm90_mixed_v(head_dim, page_size)
+        ):
+            raise NotImplementedError(
+                "BF16 Q/K with E4M3 V requires varlen Q, paged KV with seqused_k, "
+                "equal head dimensions 256 or 512 and page size 16, 32 or a multiple of 64"
+            )
+        if any(t is not None for t in (
+            dynamic_causal, mask_mod, score_mod, block_sparse_tensors, learnable_sink,
+            aux_tensors, aux_scalars, output_scale, q_descale, k_descale, v_descale,
+            scheduler_metadata, seqlen_k_per_split,
+        )) or softcap not in (None, 0.0):
+            raise NotImplementedError("BF16 Q/K with E4M3 V supports unit-scale causal or local attention")
+        if tile_mn not in (None, (64, 64)):
+            raise NotImplementedError("BF16 Q/K with E4M3 V requires 64x64 tiles")
+        tile_mn = (64, 64)
     else:
         input_tensors = {"q": q, "k": k, "v": v, "qv": qv}
         present = {name: t for name, t in input_tensors.items() if t is not None}
@@ -843,7 +874,9 @@ def _flash_attn_fwd(
         softcap = None
     qhead_per_kvhead = num_head // num_head_kv
 
-    is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and not fp8_kv_dequant
+    if mixed_v and arch // 10 != 9:
+        raise NotImplementedError("BF16 Q/K with E4M3 V requires SM90")
+    is_fp8 = q_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     # SM90 native FP8: E4M3 Q/K/V on FP8 WGMMA, fp16/bf16 output.
     native_fp8 = arch // 10 == 9 and is_fp8
     if native_fp8:
@@ -874,7 +907,7 @@ def _flash_attn_fwd(
         ]
         if kv_descale_shared:
             v_descale = k_descale
-    if (is_fp8 or fp8_kv_dequant) and requires_grad:
+    if (is_fp8 or fp8_kv_dequant or mixed_v) and requires_grad:
         raise NotImplementedError("FA4 CuTe FP8 backward is not supported yet (forward-only).")
     native_fp8_out_dtype = None
     if native_fp8:
@@ -991,9 +1024,9 @@ def _flash_attn_fwd(
     if kv_descale_shared:
         v_descale = k_descale
     dtype = torch2cute_dtype_map[q_dtype]
-    kv_dtype = torch2cute_dtype_map[k.dtype] if fp8_kv_dequant else dtype
-    if fp8_kv_dequant:
-        assert arch // 10 == 9, "fp8_kv_dequant is an SM90-only forward (compute capability 9.x)"
+    kv_dtype = torch2cute_dtype_map[v.dtype] if fp8_kv_dequant or mixed_v else dtype
+    if fp8_kv_dequant or mixed_v:
+        assert arch // 10 == 9, "FP8 KV dequantization requires SM90"
         # fp16 selects the auxiliary layouts; mQ/mO keep the caller's fp16/bf16 dtypes.
         dtype = torch2cute_dtype_map[torch.float16]
     if is_fp8:
@@ -1092,6 +1125,10 @@ def _flash_attn_fwd(
     use_swapab = mla_kernel is None and config.use_swapab
     prepare_split_metadata = mla_kernel is None and needs_split_metadata(config, inputs)
 
+    if mixed_v and not (
+        config.intra_wg_overlap and config.mma_pv_is_rs and config.tile_m == config.tile_n == 64
+    ):
+        raise NotImplementedError("BF16 Q/K with E4M3 V requires 64x64 tiles and overlapped RS PV")
     if fp8_kv_dequant:
         if not config.intra_wg_overlap or not config.mma_pv_is_rs:
             raise NotImplementedError(
@@ -1638,6 +1675,9 @@ def _flash_attn_fwd(
         sm90_hd512_kv_split,
         sm90_hd512_split_kv_producer,
     )
+    if mixed_v:
+        # Both sub-page indexing and multi-page TMA box counts are compile-time.
+        compile_key += ("mixed_v", page_size)
     # SM90 native FP8 launch-shape choices; each one is part of the compile key.
     heads_per_tile = qhead_per_kvhead if config.pack_gqa else 1
     # One M block per batch sizes the grid from max_seqlen_q, so (as in FA2's varlen grid) a
@@ -1802,7 +1842,7 @@ def _flash_attn_fwd(
                 has_aux_tensors=aux_tensors is not None,
                 output_quant_key=output_quant_key,
             )
-        elif arch // 10 == 9 and use_sm90_fp8kv_hd512:
+        elif arch // 10 == 9 and (use_sm90_fp8kv_hd512 or mixed_v):
             fa_fwd = FlashAttentionForwardSm90Fp8KV(
                 dtype,
                 head_dim,
@@ -1816,6 +1856,8 @@ def _flash_attn_fwd(
                 tile_n=config.tile_n,
                 score_mod=score_mod,
                 kv_dtype=kv_dtype,
+                bf16_qk=mixed_v,
+                page_size=page_size,
             )
         elif arch // 10 == 9:
             fa_fwd = FlashAttentionForwardSm90(
@@ -2109,10 +2151,10 @@ def _flash_attn_fwd(
                 t.view(torch.uint8) if t is not None else None
                 for t in (q_call, k_call, v_call, qv_call)
             ]
-        elif fp8_kv_dequant:
-            # FP8 MMA has native fp16/bf16 Q and E4M3 K/V. Apply the uint8 FFI
-            # workaround to K/V only (the compiled kernel takes them as uint8).
-            k_call = k_call.view(torch.uint8)
+        elif fp8_kv_dequant or mixed_v:
+            # Only the E4M3 operands use the uint8 FFI workaround.
+            if fp8_kv_dequant:
+                k_call = k_call.view(torch.uint8)
             v_call = v_call.view(torch.uint8)
         out_call = out.detach()
         if out_call.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
@@ -2256,7 +2298,7 @@ def _flash_attn_fwd(
             virtual_batch_idx=virtual_batch_idx if has_scheduler_metadata else None,
             output_scale=output_scale,
             _arch=arch,
-            hd512_combine=sm90_hd512 or use_sm90_fp8kv_hd512,
+            hd512_combine=sm90_hd512 or use_sm90_fp8kv_hd512 or (mixed_v and head_dim == 512),
             max_seqlen_q=host_max_seqlen_q if has_max_seqlen_q_hint else None,
         )
         if lse is not None and qv is not None:

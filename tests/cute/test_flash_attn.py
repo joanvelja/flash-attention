@@ -3691,6 +3691,56 @@ def test_flash_attn_kvcache_fp8_mma_v_layout_sm90():
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not IS_SM90, reason="BF16 Q/K with an E4M3 V cache is SM90-only")
+@pytest.mark.parametrize(
+    "d,page,group,splits,left",
+    [
+        (256, 16, 3, 1, 95),
+        (256, 32, 4, 7, None),
+        (256, 64, 2, 0, 1023),
+        (512, 64, 1, 1, None),
+        (512, 128, 4, 1, None),
+        (512, 128, 4, 7, 95),
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_sm90_mixed_v(d, page, group, splits, left):
+    """Preserve sub-E4M3 K differences and ignore NaNs outside the live cache."""
+    n = 193
+    pages = math.ceil(n / page)
+    q = torch.zeros(1, group, d, dtype=torch.bfloat16, device="cuda")
+    # Interleaved records and gaps between pages, as in a shared KV pool.
+    pool = torch.empty(pages, 2, page, 1, 3 * d, dtype=torch.uint8, device="cuda")
+    k, v = pool.select(1, 0).split((2 * d, d), dim=-1)
+    k, v = k.view(torch.bfloat16), v.view(torch.float8_e4m3fn)
+    table = torch.arange(pages - 1, -1, -1, dtype=torch.int32, device="cuda").unsqueeze(0)
+    start = 0 if left is None else max(0, n - 1 - left)
+    if not is_fake_mode():
+        # Adjacent keys 1 and 1 + 1/128 would both round to 1 in E4M3.
+        pos = table[0, :, None] * page + torch.arange(page, device="cuda")
+        q[..., 0] = 128
+        k.zero_()
+        k[:, :, 0, 0] = 1 + (pos % 2).float() / 128
+        values = (pos[:, :, None] == torch.arange(d, device="cuda")).float()
+        values.masked_fill_(((pos < start) | (pos >= n))[:, :, None], float("nan"))
+        v.copy_(values[:, :, None, :].to(v.dtype))
+    out, lse, *_ = _flash_attn_fwd(
+        q, k, v, cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+        seqused_k=torch.tensor([n], dtype=torch.int32, device="cuda"), page_table=table,
+        max_seqlen_q=1, max_seqlen_k=n, causal=True, window_size_left=left,
+        softmax_scale=1.0, num_splits=splits, return_lse=True,
+    )
+    if is_fake_mode():
+        return
+
+    # V is an identity matrix in logical token order, so O is the softmax itself.
+    scores = 128 + (torch.arange(start, n, device="cuda") % 2).float()
+    expected = torch.zeros_like(out, dtype=torch.float32)
+    expected[..., start:n] = scores.softmax(0)
+    torch.testing.assert_close(out.float(), expected, rtol=0.01, atol=1e-6)
+    torch.testing.assert_close(lse, scores.logsumexp(0).expand(group, 1), rtol=0, atol=1e-4)
+
+
 def _make_sm90_fp8_mma_inputs(head_dim=512, seqlen_k=64, requires_grad=False):
     """Build the smallest paged FP8-KV input accepted by the SM90 interface."""
     page_size = 64
