@@ -149,6 +149,44 @@ def test_automatic_selection_skips_measured_swapab_losses(changes, use_swapab):
     assert select_fwd_config(inputs._replace(requested_use_swapab=True)).use_swapab
 
 
+@pytest.mark.parametrize("page", [32, 64, 128, 256])
+@pytest.mark.parametrize("capacity", [8192, 32768])
+def test_e4m3_v_keeps_swapab_split_policy(page, capacity):
+    bf16 = decode(**_VARLEN_PAGED, head_dim=256, head_dim_v=256, seqlen_k_capacity=capacity)
+    mixed = bf16._replace(page_size=page, e4m3_v=True)
+    expected = select_fwd_config(bf16)
+    actual = select_fwd_config(mixed)
+    assert actual.use_swapab and actual == expected
+    assert needs_split_metadata(actual, mixed) == needs_split_metadata(expected, bf16)
+    if page < 128:
+        assert not select_fwd_config(bf16._replace(page_size=page)).use_swapab
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(page_size=16),
+        dict(page_size=None),
+        dict(device_arch=103),
+        dict(head_dim_v=128),
+        dict(num_heads=18),
+        dict(max_seqlen_q=2),
+        dict(has_max_seqlen_q_hint=False),
+        dict(has_seqused_k=False),
+        dict(requires_grad=True),
+        dict(requested_use_swapab=False),
+        dict(pack_gqa=False),
+    ],
+)
+def test_e4m3_v_cannot_fall_back_to_standard(change):
+    mixed = decode(**_VARLEN_PAGED, head_dim=256, head_dim_v=256, e4m3_v=True)
+    with pytest.raises(ValueError, match="E4M3 V"):
+        select_fwd_config(mixed._replace(**change))
+    standard = select_fwd_config(mixed._replace(e4m3_v=False, requested_use_swapab=False))
+    with pytest.raises(ValueError, match="E4M3 V"):
+        validate_fwd_config(standard, mixed)
+
+
 def test_standard_request_keeps_the_standard_kernel():
     config = select_fwd_config(decode(requested_use_swapab=False))
 

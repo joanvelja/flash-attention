@@ -181,6 +181,8 @@ class FwdHeuristicInputs(NamedTuple):
     # FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES: max FP32 partial-output bytes for automatic
     # SplitKV selection; None disables the cap. Ignored when requested_num_splits is set.
     max_splitkv_partial_bytes: int | None = DEFAULT_MAX_SPLITKV_PARTIAL_BYTES
+    # Unit-scale E4M3FN V storage with BF16 Q/K and BF16 PV. Only SwapAB can load it.
+    e4m3_v: bool = False
 
     @property
     def device_capacity(self) -> int:
@@ -1653,6 +1655,18 @@ class SwapABPolicy:
         count's grid limit is grid_rejection.
         """
         is_dense_q = not inputs.has_cu_seqlens_q
+        if inputs.e4m3_v:
+            if inputs.device_arch != 100 or inputs.dtype != "torch.bfloat16":
+                return "E4M3 V needs SM100 and BF16 Q/K"
+            # Two extra V producer groups limit the per-thread register budget.
+            if (inputs.head_dim, inputs.head_dim_v) != (256, 256) or inputs.qhead_per_kvhead > 8:
+                return "E4M3 V needs head dimensions 256 and at most 8 query heads per KV head"
+            if inputs.page_size is None or is_dense_q or not inputs.has_seqused_k:
+                return "E4M3 V needs paged KV, cu_seqlens_q and seqused_k"
+            if inputs.page_size not in (32, 64) and inputs.page_size % self.page_multiple != 0:
+                return "E4M3 V needs pages of 32, 64 or a multiple of 128 tokens"
+            if inputs.total_q > inputs.batch_size or inputs.has_score_mod or inputs.has_mask_mod:
+                return "E4M3 V needs single-token decode without score or mask modifiers"
         unsupported = {
             "cu_seqlens_k": inputs.has_cu_seqlens_k,
             "seqused_q": inputs.has_seqused_q,
@@ -1673,7 +1687,9 @@ class SwapABPolicy:
             "head dimensions": not self.supports_head_dims(inputs.head_dim, inputs.head_dim_v),
             "GQA ratio": inputs.qhead_per_kvhead > self.max_qhead_per_kvhead,
             f"page size must be a multiple of {self.page_multiple}": (
-                inputs.page_size is not None and inputs.page_size % self.page_multiple != 0
+                not inputs.e4m3_v
+                and inputs.page_size is not None
+                and inputs.page_size % self.page_multiple != 0
             ),
             # The launch grid holds the batch in grid Z, or grid Y when split-major.
             f"batch_size must be at most {CUDA_MAX_GRID_DIM_YZ}": (
@@ -1996,6 +2012,10 @@ def _sm120_hd512_config(tile_m: int, tile_n: int, num_splits: int, pack_gqa: boo
 
 def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     _validate_max_splitkv_partial_bytes(inputs.max_splitkv_partial_bytes)
+    if inputs.e4m3_v:
+        reason = SWAPAB.rejection(inputs) or SWAPAB.request_veto(inputs)
+        if reason is not None or inputs.requested_use_swapab is False:
+            raise ValueError(f"E4M3 V requires SwapAB: {reason or 'backend disabled'}")
     if inputs.device_capacity == 12 and inputs.head_dim == 512 and inputs.head_dim_v == 512:
         h = inputs.qhead_per_kvhead
         can_pack_16 = h > 1 and 16 % h == 0
@@ -2452,6 +2472,10 @@ _FWD_SM100_ONLY_NEUTRAL_FIELDS = dict(
 @lru_cache(maxsize=1024)
 def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
     """Reject known unsupported or silently normalized config combinations."""
+    if inputs.e4m3_v:
+        reason = SWAPAB.rejection(inputs)
+        if reason is not None or not config.use_swapab:
+            raise ValueError(f"E4M3 V requires SwapAB: {reason or 'standard config'}")
     if config.pack_gqa and inputs.sparse_mask_per_head:
         raise ValueError("PackGQA requires head-broadcast sparse masks")
     if inputs.pack_gqa is not None and inputs.pack_gqa != config.pack_gqa:

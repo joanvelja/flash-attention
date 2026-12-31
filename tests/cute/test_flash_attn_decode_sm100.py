@@ -618,6 +618,64 @@ def varlen_paged_inputs(dims=(128, 128), page_size=128, seed=5):
     return q, q_var, k, v, table, used, cu_seqlens_q, rows
 
 
+@pytest.mark.skipif(
+    not SM100 or torch.cuda.get_device_capability() != (10, 0), reason="SM100 mixed-width decode"
+)
+@pytest.mark.parametrize("ns", [1, 3])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_e4m3_v_paged_decode(ns):
+    """Packed, reversed pages must match FA4 on the exact widened values.
+
+    Reuse one process and Q/K dtype across the BF16 and mixed calls, and
+    across all page widths, to exercise both compile-key distinctions.
+    """
+    torch.manual_seed(31)
+    q = torch.randn((4, 6, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((4, 512, 2, 256), device="cuda", dtype=q.dtype)
+    v = torch.randn_like(k).to(torch.float8_e4m3fn)
+    used = torch.tensor([0, 1, 257, 511], device="cuda", dtype=torch.int32)
+    cu = torch.arange(5, device="cuda", dtype=torch.int32)
+    codes = v.view(torch.uint8)
+    # The singleton sequence reads every finite code, including both signs
+    # of the smallest subnormal. Leave the two NaN codes for padding only.
+    sweep = torch.arange(256, device="cuda", dtype=torch.int32)
+    codes[1, 0] = (sweep - (sweep % 128 == 127).int()).to(torch.uint8)
+    wide = v.bfloat16()
+    tail = torch.arange(512, device="cuda")[None, :] >= used[:, None]
+    codes.masked_fill_(tail[:, :, None, None], 255)
+
+    def decode_pages(keys, values, table):
+        return interface.flash_attn_varlen_func(
+            q, keys, values, cu_seqlens_q=cu, max_seqlen_q=1, seqused_k=used,
+            page_table=table, window_size=(274, 0), num_splits=ns, return_lse=True,
+        )
+
+    linear = torch.arange(16, device="cuda", dtype=torch.int32).reshape(4, -1)
+    expected, expected_lse = decode_pages(
+        k.view(-1, 128, 2, 256), wide.view(-1, 128, 2, 256), linear
+    )
+    results = []
+    for page in (128, 64, 32):
+        # The second layer is a gap between physical pages. Each row has
+        # 512 bytes of BF16 K followed by 256 bytes of E4M3FN V.
+        pages = 4 * 512 // page
+        cache = torch.empty((pages, 2, page, 2, 768), device="cuda", dtype=torch.uint8)[:, 0]
+        kp = cache[..., :512].view(q.dtype)
+        vp = cache[..., 512:]
+        kp.copy_(k.reshape_as(kp).flip(0))
+        vp.copy_(codes.reshape_as(vp).flip(0))
+        table = torch.arange(pages, device="cuda", dtype=torch.int32).flip(0).reshape(4, -1)
+        results.append(decode_pages(kp, vp.view(v.dtype), table))
+    if is_fake_mode():
+        return
+    ref = decode_reference(q[:, None], k, wide, seqused=used, window=274)
+    assert_decode_close(expected[:, None], expected_lse.T[..., None], ref)
+    for out, lse in results:
+        assert out.dtype == q.dtype
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(lse, expected_lse)
+
+
 @pytest.mark.parametrize("ns", [1, 3, 0])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_varlen_paged_decode(ns):

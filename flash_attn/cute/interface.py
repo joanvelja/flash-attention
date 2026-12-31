@@ -55,6 +55,7 @@ if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
 from flash_attn.cute import utils
 from flash_attn.cute import fa_logging
 from flash_attn.cute.cute_dsl_utils import (
+    _is_aligned_layout,
     get_aux_tensor_metadata,
     get_broadcast_dims,
     get_num_sms_for_selection,
@@ -727,6 +728,24 @@ def _flash_attn_fwd(
         t is not None and t.requires_grad for t in (q, k, v, qv, learnable_sink)
     )
     fake_mode = is_fake_mode()
+    # Mixed-width decode must never materialize an aligned copy of the cache.
+    e4m3_v = (
+        v is not None and v.dtype == torch.float8_e4m3fn
+        and q is not None and k is not None and q.dtype == k.dtype == torch.bfloat16
+    )
+    if e4m3_v:
+        if page_table is None or cu_seqlens_q is None or seqused_k is None:
+            raise ValueError("E4M3 V needs paged KV, cu_seqlens_q and seqused_k")
+        if q.ndim != 3 or k.ndim != 4 or k.shape != v.shape or min(k.shape) < 1:
+            raise ValueError("E4M3 V needs Q[T,H,D] and paged K/V[P,S,Hkv,D]")
+        if any(t.device != q.device for t in (k, v, page_table, cu_seqlens_q, seqused_k)):
+            raise ValueError("E4M3 V needs all inputs on one device")
+        if not all(_is_aligned_layout(t, 16) for t in (q, k, v)):
+            raise ValueError("E4M3 V needs contiguous channels and 16-byte aligned Q/K/V rows")
+        if any(t is not None for t in (qv, scales, aux_tensors, gather_kv_indices)):
+            raise ValueError("E4M3 V uses unit scale and does not support MLA or auxiliary tensors")
+        if softmax_scale is not None and (not math.isfinite(softmax_scale) or softmax_scale <= 0):
+            raise ValueError("E4M3 V needs a finite positive softmax scale")
     q, k, v, qv = [maybe_contiguous(t) for t in (q, k, v, qv)]
     assert q is not None or qv is not None
     assert v is not None
@@ -817,7 +836,7 @@ def _flash_attn_fwd(
         "inputs must be float16, bfloat16, fp8 e4m3fn, or fp8 e5m2"
     )
     
-    if not qk_blockscaled:
+    if not qk_blockscaled and not e4m3_v:
         assert all(t is None or t.dtype == v.dtype for t in (q, k, qv)), (
             "q, k, v, and qv must have the same dtype"
         )
@@ -882,8 +901,8 @@ def _flash_attn_fwd(
         if arch // 10 != 10:
             raise NotImplementedError("QK MXFP8 requires SM100-family hardware")
 
-    is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-    if is_fp8 and requires_grad:
+    is_fp8 = not e4m3_v and v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    if (is_fp8 or e4m3_v) and requires_grad:
         raise NotImplementedError("FA4 CuTe FP8 backward is not supported yet (forward-only).")
     out_torch_dtype = torch.bfloat16 if is_fp8 or qk_blockscaled else q_dtype
     device = v.device
@@ -1008,6 +1027,7 @@ def _flash_attn_fwd(
         has_aux_scalars=aux_scalars is not None,
         mxfp8_path="pv" if pv_blockscaled else "qk" if qk_blockscaled else None,
         pv_normalizer=PvNormalizer(pv_normalizer),
+        e4m3_v=e4m3_v,
         mla=None if qv is None else dict(
             is_topk_gather=gather_kv_indices is not None,
             gather_bwd_recompute_p=gather_bwd_recompute_p,
@@ -1416,6 +1436,9 @@ def _flash_attn_fwd(
         tensormap_workspace is not None,
     )
 
+    if e4m3_v:
+        # Both mixed-width TMA box sizes specialize on physical pages.
+        compile_key += ("e4m3_v", page_size)
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
                         get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer)
@@ -1672,7 +1695,10 @@ def _flash_attn_fwd(
                 )
                 if use_swapab:
                     from flash_attn.cute.flash_fwd_decode_sm100 import FlashAttentionForwardSm100SwapAB
-                    fwd_cls = FlashAttentionForwardSm100SwapAB
+                    fwd_cls = partial(
+                        FlashAttentionForwardSm100SwapAB,
+                        e4m3_v_page_size=page_size if e4m3_v else None,
+                    )
                 fa_fwd = fwd_cls(
                     head_dim,
                     head_dim_v,
@@ -1927,6 +1953,8 @@ def _flash_attn_fwd(
         ]
         if qk_blockscaled:
             q_call, k_call = q_call.view(torch.uint8), k_call.view(torch.uint8)
+        if e4m3_v:
+            v_call = v_call.view(torch.uint8)
         if is_fp8:
             # need uint8 workaround until we pin torch >= 2.11.0 where fp8 export is supported
             q_call, k_call, v_call, qv_call = [
@@ -4654,6 +4682,13 @@ def flash_attn_varlen_func(
         used page. Their scores are masked, but P = 0 times a NaN V row is still NaN, so those
         rows must be finite (their values do not matter). Pages a sequence does not use may hold
         anything, including NaN, also for a sequence with seqused_k = 0.
+
+    With BF16 Q/K and float8_e4m3fn V, paged SM100 decode stages V by TMA and
+    widens it before the BF16 PV multiply. This requires head dimensions 256, at most eight
+    Q heads per KV head, cu_seqlens_q, max_seqlen_q=1, seqused_k, 16-byte aligned
+    rows, and pages of 32, 64 or a multiple of 128 tokens. Use unit scale (scales=None)
+    and inference only. Unsupported requests raise instead of switching kernels.
+    Unused V rows in the last page may contain NaNs on this path.
 
     max_seqlen_q/k: optional scalar length bounds. With Blackwell cumulative
         lengths, tensor hints are not read on the host. A Python integer also

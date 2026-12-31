@@ -7,8 +7,11 @@
 # optional LSE is (splits,B,H) fp32 natural log. Empty splits write O=0 and, when requested, LSE=-inf.
 # The caller launches the shared FA4 combine if splits>1. With per-sequence split counts (from the
 # prepare-scheduler kernel), split CTAs past their sequence's count exit without writing.
-# One CTA = 16 warps: 0 QK MMA, 1 PV MMA, 2 K/V load + final statistics,
+# Default CTA = 16 warps: 0 QK MMA, 1 PV MMA, 2 K/V load + final statistics,
 # 3 Q load + O store, WGs 1/2 alternating softmax, WG3 O correction.
+# With BF16 Q/K and E4M3 V, warp 2 loads K and warp 3 stages packed V by TMA.
+# Two more WGs each widen half of V into a dedicated BF16 ring. Both MMAs,
+# softmax and correction stay unchanged.
 
 import math
 from functools import partial
@@ -23,6 +26,8 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.typing import Float32, Int32
 
 from cutlass import const_expr
+from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass._mlir.dialects import llvm
 from quack import copy_utils
 
 from flash_attn.cute.block_info import BlockInfo
@@ -54,6 +59,43 @@ WG_SIZE = WARPS_PER_WG * WARP_SIZE
 MMA_N_MIN = 8
 NUM_SOFTMAX_WG = 2
 NUM_WG = NUM_SOFTMAX_WG + 2
+NUM_V_WG = 2
+
+
+@dsl_user_op
+def widen_e4m3x4(word: Int32, *, loc=None, ip=None):
+    """Four contiguous E4M3FN codes -> two BF16 pairs in channel order.
+
+    CUDA 13.2+ can express this in two packed conversions. For older
+    assemblers FP16 is exact for every finite E4M3 value, even subnormals.
+    """
+    if hasattr(cutlass, "target_version") and cutlass.target_version(min_version="13.2"):
+        body = "cvt.rn.bf16x2.e4m3x2 $0, lo;\ncvt.rn.bf16x2.e4m3x2 $1, hi;"
+    else:
+        body = """
+            .reg .b32 half2;
+            .reg .b16 a, b;
+            cvt.rn.f16x2.e4m3x2 half2, lo;
+            mov.b32 {a, b}, half2;
+            cvt.rn.bf16.f16 a, a;
+            cvt.rn.bf16.f16 b, b;
+            mov.b32 $0, {a, b};
+            cvt.rn.f16x2.e4m3x2 half2, hi;
+            mov.b32 {a, b}, half2;
+            cvt.rn.bf16.f16 a, a;
+            cvt.rn.bf16.f16 b, b;
+            mov.b32 $1, {a, b};
+        """
+    pair = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 2),
+        [Int32(word).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b16 lo, hi; mov.b32 {lo, hi}, $2;\n" + body + "\n}",
+        "=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return [Int32(llvm.extractvalue(T.i32(), pair, [i], loc=loc, ip=ip)) for i in range(2)]
 
 
 @cute.jit
@@ -121,10 +163,10 @@ def kv_cache_unit(
 ) -> Tuple[Int32, Int32]:
     """Coordinates (unit, (kv head, batch) index) of logical KV unit `unit` in the K/V views.
 
-    A unit is one 128-token MMA subtile. With a page table the unit lies in one physical page
+    A unit is an MMA subtile or a smaller K box. With a page table the unit lies in one physical page
     (page_size % unit_tokens == 0): the unit index is the offset within the page, and the page
-    replaces the batch in the (kv head, batch) mode. Resolving per unit lets a 256-token KV
-    block span two pages. A unit wholly past seqlen_k owns no page: it gets an out-of-range page
+    replaces the batch in the (kv head, batch) mode. A block can span multiple pages.
+    A unit wholly past seqlen_k owns no page: it gets an out-of-range page
     so its TMA loads zero-fill (still crediting the full transaction bytes) instead of reading
     an unowned page, which may hold NaN, or a page-table entry past the end of the row. A unit
     that straddles seqlen_k loads its whole page rows, so tokens past seqlen_k inside a used page
@@ -232,7 +274,12 @@ class _SwapABCore:
         is_local=False,
         *,
         head_dim_v,
+        e4m3_v_page_size,
     ):
+        self.mixed_v = e4m3_v_page_size is not None
+        self.page_size = e4m3_v_page_size
+        self.k_subpages = self.mixed_v and self.page_size < 128
+        self.num_wg = NUM_WG + (NUM_V_WG if self.mixed_v else 0)
         self.tile_hq = tile_hq
         self.tile_n = tile_n
         self.head_dim = head_dim
@@ -260,28 +307,36 @@ class _SwapABCore:
         class SharedStorage:
             mbar_q: cute.struct.MemRange[cutlass.Int64, 1]
             mbar_kv: cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages_kv]
+            if self.mixed_v:
+                mbar_raw: cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages_raw]
             mbar_s: cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages_s]
             mbar_p: cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages_p]
             mbar_o: cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages_o]
             tmem_holding_buf: Int32
-            # Per-head running max for softmax/correction; split stats later publish 1/L here.
+            # The running maximum stays live through the last softmax reads.
             sRowMax: cute.struct.Align[cute.struct.MemRange[Float32, tile_hq_mma], 128]
-            # Per-warp row sums from the correction WG for the split statistics.
+            # Return 1/L through the row-sum storage. The correction load spans
+            # tile_hq_mma floats, even with just one head and four warp sums.
             sRowSumWarp: cute.struct.Align[
-                cute.struct.MemRange[Float32, WARPS_PER_WG * self.tile_hq], 128
+                cute.struct.MemRange[Float32, max(tile_hq_mma, WARPS_PER_WG * self.tile_hq)], 128
             ]
             sP: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sP_layout)], 1024]
             sQ: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sQ_layout)], 1024]
-            # One ring for both K and V^T tiles (same bytes, two swizzled views), reused for O.
+            if self.mixed_v:
+                sRawV: cute.struct.Align[
+                    cute.struct.MemRange[cutlass.Float8E4M3FN, cute.cosize(self.raw_layout)], 1024
+                ]
+            # K and V^T share this storage (disjoint rings with E4M3 V). O aliases after PV.
             sKV: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sK_layout)], 1024]
 
         return SharedStorage
 
     def plan_kv_ring(self, tiled_mma_qk, sQ_layout, sP_layout):
-        """Size the K/V ring one stage below the deepest that fits; sets the stages and storage.
+        """Size the K/V ring after reserving any packed E4M3 V stages.
 
-        The deepest ring measured up to 4% slower on B200 for head_dim 64 MHA decode (13 vs 12
-        stages), and the decode heuristics were tuned at this depth.
+        The default shared ring stays one stage below the deepest that fits: the deepest
+        measured up to 4% slower on B200 for head_dim 64 MHA decode (13 vs 12 stages).
+        Separate K and V rings use all full stages.
         """
 
         def storage_for(num_stages_kv):
@@ -300,7 +355,15 @@ class _SwapABCore:
             num_stages_kv -= 1
             storage_for(num_stages_kv)
         assert num_stages_kv > 1
-        return storage_for(num_stages_kv - 1)
+        layout = storage_for(num_stages_kv if self.mixed_v else num_stages_kv - 1)
+        if self.mixed_v:
+            # Consecutive V stages belong to alternate WGs. Reserve two per WG.
+            self.num_stages_v = self.num_stages_raw
+            self.num_stages_k = self.num_stages_kv - self.num_stages_v
+            assert self.num_stages_k >= 2
+        else:
+            self.num_stages_k = self.num_stages_v = self.num_stages_kv
+        return layout
 
     @cute.jit
     def __call__(
@@ -411,12 +474,21 @@ class _SwapABCore:
         sO_layout = cute.tile_to_shape(sO_layout_atom, O_shape, order=(1, 0))
         sO_layout = cute.flat_divide(sO_layout, (tile_m, tile_hq_mma))
 
+        self.raw_layout = None
+        if const_expr(self.mixed_v):
+            self.num_stages_raw = 2 * NUM_V_WG
+            raw_atom = tcgen05.make_smem_layout_atom(
+                tcgen05.mma.SmemLayoutAtomKind.K_SW128, mV.element_type
+            )
+            self.raw_layout = cute.tile_to_shape(
+                raw_atom, (tile_k, tile_m, self.num_stages_raw), order=(1, 0, 2)
+            )
         sK_layout = self.plan_kv_ring(tiled_mma_qk, sQ_layout, sP_layout)
         sVt_layout = sm100_utils.make_smem_layout_a(
             tiled_mma_pv, self.mma_tiler, self.dtype, self.num_stages_kv
         )
-        # The V^T view and the O staging tile alias the K ring. A V^T stage must span exactly the
-        # bytes of a K stage: the KV pipeline arms one transaction count for both.
+        # Both views must have the same stage stride. The shared TMA ring uses one
+        # transaction count for K and V. With E4M3 V this stride separates the two rings.
         ring_bytes = cute.size_in_bytes(self.dtype, sK_layout)
         k_stage_bytes = cute.size_in_bytes(self.dtype, cute.select(sK_layout, mode=[0, 1, 2]))
         vt_stage_bytes = cute.size_in_bytes(self.dtype, cute.select(sVt_layout, mode=[0, 1, 2]))
@@ -436,22 +508,41 @@ class _SwapABCore:
             tiled_mma_qk,
             cluster_shape_vmnk,
         )
-        tma_atom_K, mK_tma = cute.nvgpu.make_tiled_tma_atom_A(
-            tma_load_op,
-            mK_qk,
-            cute.select(sK_layout, mode=[0, 1, 2]),
-            self.mma_tiler,
-            tiled_mma_qk,
-            cluster_shape_vmnk,
-        )
-        tma_atom_V, mVt_tma = cute.nvgpu.make_tiled_tma_atom_A(
-            tma_load_op,
-            mVt_pv,
-            cute.select(sVt_layout, mode=[0, 1, 2]),
-            self.mma_tiler,
-            tiled_mma_pv,
-            cluster_shape_vmnk,
-        )
+        if const_expr(not self.k_subpages):
+            tma_atom_K, mK_tma = cute.nvgpu.make_tiled_tma_atom_A(
+                tma_load_op,
+                mK_qk,
+                cute.select(sK_layout, mode=[0, 1, 2]),
+                self.mma_tiler,
+                tiled_mma_qk,
+                cluster_shape_vmnk,
+            )
+        else:
+            # One page per TMA box. Within each 128x64 K stage, 32- and
+            # 64-row offsets are multiples of a full 1 KiB SW128 period.
+            k_box = (self.page_size, tile_k)
+            k_atom = tcgen05.make_smem_layout_atom(
+                tcgen05.mma.SmemLayoutAtomKind.K_SW128, self.dtype
+            )
+            k_layout = cute.tile_to_shape(k_atom, k_box, order=(1, 0))
+            tma_atom_K, mK_tma = cpasync.make_tiled_tma_atom(tma_load_op, mK_qk, k_layout, k_box)
+        if const_expr(self.mixed_v):
+            # Load tokens x contiguous channels. The producer WGs write V^T
+            # in the PV operand layout after masking and widening the bytes.
+            v_box = (min(self.page_size, tile_k), tile_m)
+            v_layout = cute.tile_to_shape(raw_atom, v_box, order=(1, 0))
+            tma_atom_V, mVt_tma = cpasync.make_tiled_tma_atom(
+                tma_load_op, gemm_view(mV, [1, 3, 2, 0]), v_layout, v_box
+            )
+        else:
+            tma_atom_V, mVt_tma = cute.nvgpu.make_tiled_tma_atom_A(
+                tma_load_op,
+                mVt_pv,
+                cute.select(sVt_layout, mode=[0, 1, 2]),
+                self.mma_tiler,
+                tiled_mma_pv,
+                cluster_shape_vmnk,
+            )
         # Bound dense V loads by seqused_k, as FlashAttentionForwardSm100 does: the load warp
         # rewrites its CTA's copy of the V^T descriptor so tokens at or past the sequence end
         # arrive zero-filled. Masking P alone cannot keep unused NaN cache rows out of the PV
@@ -513,6 +604,7 @@ class _SwapABCore:
             sQ_layout,
             sK_layout,
             sVt_layout,
+            self.raw_layout,
             sO_layout,
             sP_layout,
             window_size_left,
@@ -525,7 +617,7 @@ class _SwapABCore:
             tensormap_workspace if const_expr(self.ragged_tma_V) else None,
         ).launch(
             grid=grid,
-            block=(NUM_WG * WG_SIZE, 1, 1),
+            block=(self.num_wg * WG_SIZE, 1, 1),
             cluster=(1, 1, 1),
             smem=self.shared_storage.size_in_bytes(),
             stream=stream,
@@ -556,6 +648,7 @@ class _SwapABCore:
         sQ_layout: cute.ComposedLayout,
         sK_layout: cute.ComposedLayout,
         sVt_layout: cute.ComposedLayout,
+        raw_layout: cute.ComposedLayout | None,
         sO_layout: cute.ComposedLayout,
         sP_layout: cute.ComposedLayout,
         window_size_left: Int32 | None,
@@ -610,6 +703,7 @@ class _SwapABCore:
                 sQ_layout,
                 sK_layout,
                 sVt_layout,
+                raw_layout,
                 sO_layout,
                 sP_layout,
                 window_size_left,
@@ -623,6 +717,122 @@ class _SwapABCore:
                 mV_gmem,
                 tensormap_workspace,
             )
+
+    @cute.jit
+    def load_paged_boxes(
+        self,
+        mX: cute.Tensor,
+        sX: cute.Tensor,
+        tma_atom: cute.CopyAtom,
+        mPageTable: cute.Tensor,
+        pipe,
+        n_block_min: Int32,
+        num_n_blocks: Int32,
+        bh_idx: Int32,
+        num_heads_kv: Int32,
+        seqlen_k: Int32,
+        is_value: cutlass.Constexpr[bool],
+    ):
+        """Fill each stage with one or more page loads on a single TMA barrier."""
+        tile_m, _, tile_k = self.mma_tiler
+        tokens, channels = (tile_k, tile_m) if const_expr(is_value) else (tile_m, tile_k)
+        stages = self.num_stages_raw if const_expr(is_value) else self.num_stages_k
+        rows = min(self.page_size, tokens)
+        parts = tokens // rows
+        assert rows * parts == tokens
+        if const_expr(not is_value):
+            assert cute.crd2idx(((1, 0), 0, 0, 0), sX.layout) == tile_k
+            assert cute.crd2idx(((0, 0), 0, 0, 1), sX.layout) == tile_m * tile_k
+        box_layout = cute.make_layout(
+            (rows, channels, stages), stride=(channels, 1, tokens * channels)
+        )
+        state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, stages)
+        token = cutlass.Boolean(True)
+        n_stripes = self.tile_n // tokens
+        for stripe in cutlass.range(num_n_blocks * n_stripes, unroll=1):
+            # A missing page maps beyond the descriptor bounds, so it
+            # contributes zeros and still credits all expected bytes.
+            unit = (n_block_min * n_stripes + stripe) * parts
+            srcs, dsts = [], []
+            for part in cutlass.range_constexpr(parts):
+                off, bh = kv_cache_unit(
+                    unit + part,
+                    bh_idx,
+                    num_heads_kv,
+                    rows,
+                    mPageTable,
+                    self.page_size,
+                    seqlen_k,
+                    mX.shape[2][1],
+                )
+                g_box = cute.local_tile(mX, (rows, channels), (off, None, bh))
+                s_box = cute.make_tensor(sX.iterator + part * rows * channels, box_layout)
+                dst, src = cpasync.tma_partition(
+                    tma_atom,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(s_box, 0, 2),
+                    cute.group_modes(g_box, 0, 2),
+                )
+                srcs.append(src)
+                dsts.append(dst)
+            for d in cutlass.range_constexpr(self.head_dim // channels):
+                pipe.producer_acquire(state, token)
+                barrier = pipe.producer_get_barrier(state)
+                for part in cutlass.range_constexpr(parts):
+                    cute.copy(
+                        tma_atom,
+                        srcs[part][None, d],
+                        dsts[part][None, state.index],
+                        tma_bar_ptr=barrier,
+                    )
+                pipe.producer_commit(state)
+                state.advance()
+                token = pipe.producer_try_acquire(state)
+
+    @cute.jit
+    def read_v_stage(
+        self,
+        src: cute.Tensor,
+        thread: Int32,
+        start: Int32,
+        first_key: Int32,
+        end_key: Int32,
+        raw: cute.Tensor,
+    ):
+        """Read a 64x128 packed stage, zeroing invisible tokens before PV."""
+        atom = cute.make_copy_atom(
+            cute.nvgpu.CopyUniversalOp(), cutlass.Float8E4M3FN, num_bits_per_copy=64
+        )
+        col = (thread % 16) * 8
+        for i in cutlass.range_constexpr(8):
+            row = i * 8 + thread // 16
+            vec = raw[None, i]
+            offset = cute.crd2idx((row, col), src.layout)
+            ptr = src.iterator + cute.assume(offset, divby=8)
+            cute.copy(atom, cute.make_tensor(ptr, vec.layout), vec)
+            if start + row < first_key or start + row >= end_key:
+                cute.recast_tensor(vec, Int32).fill(0)
+
+    @cute.jit
+    def write_v_stage(self, raw: cute.Tensor, stage: cute.Tensor, thread: Int32):
+        """Publish one MN-major, SW128 BF16 stage from the prefetched register bytes."""
+        tile_m, _, tile_k = self.mma_tiler
+        dst = cute.composition(stage, cute.make_ordered_layout((tile_m, tile_k), order=(0, 1)))
+        store = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128)
+        col = (thread % 16) * 8
+        for i in cutlass.range_constexpr(tile_k // 8):
+            row = i * 8 + thread // 16
+            packed = cute.recast_tensor(raw[None, i], Int32)
+            wide = cute.make_rmem_tensor(8, self.dtype)
+            words = cute.recast_tensor(wide, Int32)
+            for j in cutlass.range_constexpr(2):
+                pair = widen_e4m3x4(packed[j])
+                words[2 * j] = pair[0]
+                words[2 * j + 1] = pair[1]
+            offset = cute.crd2idx((col, row), dst.layout)
+            ptr = dst.iterator + cute.assume(offset, divby=8)
+            cute.copy(store, wide, cute.make_tensor(ptr, wide.layout))
 
     @cute.jit
     def attn_cta(
@@ -645,6 +855,7 @@ class _SwapABCore:
         sQ_layout: cute.ComposedLayout,
         sK_layout: cute.ComposedLayout,
         sVt_layout: cute.ComposedLayout,
+        raw_layout: cute.ComposedLayout | None,
         sO_layout: cute.ComposedLayout,
         sP_layout: cute.ComposedLayout,
         window_size_left: Int32 | None,
@@ -737,6 +948,8 @@ class _SwapABCore:
         sQ = storage.sQ.get_tensor(sQ_layout.outer, swizzle=sQ_layout.inner)
         sP = storage.sP.get_tensor(sP_layout.outer, swizzle=sP_layout.inner)
 
+        if const_expr(self.mixed_v):
+            sRawV = storage.sRawV.get_tensor(raw_layout.outer, swizzle=raw_layout.inner)
         sK = storage.sKV.get_tensor(sK_layout.outer, swizzle=sK_layout.inner)
         sVt_iter = cute.recast_ptr(sK.iterator, sVt_layout.inner, dtype=self.dtype)
         sVt = cute.make_tensor(sVt_iter, sVt_layout.outer)
@@ -794,6 +1007,7 @@ class _SwapABCore:
         assert vec_layout.shape == ((tile_hq, 1), 1, tile_hq_mma // tile_hq)
 
         sRowMax = storage.sRowMax.get_tensor(vec_layout)
+        sInvSum = storage.sRowSumWarp.get_tensor(vec_layout)
         sRowSumWarp = storage.sRowSumWarp.get_tensor(
             cute.make_layout(shape=(WARPS_PER_WG, tile_hq), stride=(tile_hq, 1))
         )
@@ -823,6 +1037,7 @@ class _SwapABCore:
         bar_sum_empty = NamedBarrier(int(B.SumEmptyWG1), 2 * WG_SIZE)
         bar_max_done = NamedBarrier(int(B.MaxDone), WG_SIZE + WARP_SIZE)
         bar_stats_ready = NamedBarrier(int(B.StatsReady), WG_SIZE + WARP_SIZE)
+        # Correction and the statistics warp rendezvous at different instruction sites.
         bar_sum_done = NamedBarrier(int(B.SumDone), WG_SIZE + WARP_SIZE)
         bar_qk_issued = NamedBarrier(int(B.QKIssued), 2 * WARP_SIZE)
         bar_pv_issued = NamedBarrier(int(B.PVIssued), 2 * WARP_SIZE)
@@ -835,6 +1050,9 @@ class _SwapABCore:
             with cute.arch.elect_one():
                 cute.arch.mbarrier_init(mbar_q_full, 1)
                 cute.arch.mbarrier_init_fence()
+            # Publish the Q barrier to the warp before the elected transaction arrival.
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive_and_expect_tx(mbar_q_full, q_tx_bytes)
             # Q: all query heads of this KV head, loaded once, one 64-dim chunk per stage. Only
             # warp 3 initializes and produces this barrier, so the load starts before the
@@ -854,12 +1072,32 @@ class _SwapABCore:
         kv_tx_bytes = cute.size_in_bytes(self.dtype, cute.select(sK_layout, mode=[0, 1, 2]))
         pipeline_kv = pipeline.PipelineTmaUmma.create(
             barrier_storage=storage.mbar_kv.data_ptr(),
-            num_stages=self.num_stages_kv,
+            num_stages=self.num_stages_k,
             producer_group=one_thread,
             consumer_group=one_thread,
             tx_count=kv_tx_bytes,
             defer_sync=True,
         )
+        if const_expr(self.mixed_v):
+            # PipelineTmaAsync signals once per consumer warp. Consecutive
+            # raw stages belong to alternate V WGs, four warps per stage.
+            pipeline_raw = pipeline.PipelineTmaAsync.create(
+                barrier_storage=storage.mbar_raw.data_ptr(),
+                num_stages=self.num_stages_raw,
+                producer_group=one_thread,
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, WARPS_PER_WG),
+                tx_count=tile_k * tile_m,
+                defer_sync=True,
+            )
+            pipeline_v = pipeline.PipelineAsyncUmma.create(
+                barrier_storage=storage.mbar_kv.data_ptr() + 2 * self.num_stages_k,
+                num_stages=self.num_stages_v,
+                producer_group=wg_threads,
+                consumer_group=one_thread,
+                defer_sync=True,
+            )
+        else:
+            pipeline_v = pipeline_kv
         pipeline_s = pipeline.PipelineUmmaAsync.create(
             barrier_storage=storage.mbar_s.data_ptr(),
             num_stages=self.num_stages_s,
@@ -888,7 +1126,7 @@ class _SwapABCore:
         # barrier publishes both the allocation and the mbarrier inits to the CTA.
         tmem = TmemAllocator(
             storage.tmem_holding_buf.ptr,
-            barrier_for_retrieve=NamedBarrier(int(B.TmemPtr), NUM_WG * WG_SIZE),
+            barrier_for_retrieve=NamedBarrier(int(B.TmemPtr), self.num_wg * WG_SIZE),
             allocator_warp_id=mma_pv_warp_id,
         )
         tmem.allocate(num_tmem_cols)
@@ -904,8 +1142,8 @@ class _SwapABCore:
                 bar_max_done.arrive()
                 if lane_idx < tile_hq:
                     sRowSumWarp[wg_warp_idx, lane_idx] = Float32(0.0)
-                bar_sum_done.arrive()
-            for o_idx in cutlass.range(thread_id, hdim_v * tile_hq, NUM_WG * WG_SIZE):
+                bar_sum_done.arrive_and_wait_unaligned()
+            for o_idx in cutlass.range(thread_id, hdim_v * tile_hq, self.num_wg * WG_SIZE):
                 head = o_idx // hdim_v
                 if head < qhead_per_kvhead and q_row < num_q_rows:
                     global_head = (bh_idx % num_heads_kv) * qhead_per_kvhead + head
@@ -917,6 +1155,21 @@ class _SwapABCore:
             if cutlass.const_expr(setmaxreg):
                 cute.arch.setmaxregister_decrease(num_regs_mma_load)
 
+            if const_expr(self.mixed_v):
+                # Q was issued in the prologue. This warp is available until the final O store.
+                self.load_paged_boxes(
+                    mV,
+                    sRawV,
+                    tma_atom_V,
+                    mPageTable,
+                    pipeline_raw,
+                    n_block_min,
+                    num_n_blocks,
+                    bh_idx,
+                    num_heads_kv,
+                    seqlen_k,
+                    True,
+                )
             # Wait until the correction WG has staged the final O, then TMA-store this split's partial.
             bar_o_done.arrive_and_wait()
             for dm in cutlass.range_constexpr(num_d_tiles):
@@ -931,6 +1184,21 @@ class _SwapABCore:
             # The ring SMEM must stay valid until the bulk store has read it.
             cute.arch.cp_async_bulk_wait_group(0, read=True)
 
+        elif const_expr(self.k_subpages) and warp_idx == load_kv_warp_id:
+            self.load_paged_boxes(
+                mK,
+                sK,
+                tma_atom_K,
+                mPageTable,
+                pipeline_kv,
+                n_block_min,
+                num_n_blocks,
+                bh_idx,
+                num_heads_kv,
+                seqlen_k,
+                False,
+            )
+
         elif warp_idx == load_kv_warp_id:
             if cutlass.const_expr(setmaxreg):
                 cute.arch.setmaxregister_decrease(num_regs_mma_load)
@@ -938,9 +1206,9 @@ class _SwapABCore:
             # Producer for the shared ring. Loop iteration s pushes K(s) and V(s - lookahead), so the
             # stream is K0 K1 K2 | V0 K3 V1 ... and finally the trailing V tiles V(N-3) V(N-2) V(N-1).
             kv_tiler = (tile_m, tile_k)
-            kv_state = pipeline.make_pipeline_state(Producer, self.num_stages_kv)
+            kv_state = pipeline.make_pipeline_state(Producer, self.num_stages_k)
             kv_token = cutlass.Boolean(True)
-            page_size = mK.shape[0]
+            page_size = self.page_size if const_expr(self.mixed_v) else mK.shape[0]
             num_pages = mK.shape[2][1]
             tensormap_manager = None
             tensormap_V_gmem = None
@@ -966,7 +1234,9 @@ class _SwapABCore:
                         load_kv_warp_id,
                         (None,),
                     )
-            for s in cutlass.range(kv_lookahead + num_n_blocks):
+            # With separate rings this warp pushes only K, with no trailing V blocks.
+            trailing_v = 0 if const_expr(self.mixed_v) else kv_lookahead
+            for s in cutlass.range(trailing_v + num_n_blocks):
                 if s < num_n_blocks:
                     k_units = kv_cache_block(
                         s + n_block_min,
@@ -995,7 +1265,7 @@ class _SwapABCore:
                                 pipeline_kv, kv_state, kv_token, tma_atom_K, tKgK[None, dk], tKsK
                             )
 
-                if s >= kv_lookahead:
+                if const_expr(not self.mixed_v) and s >= kv_lookahead:
                     v_block = s - kv_lookahead + n_block_min
                     bounded_v = None
                     if const_expr(self.ragged_tma_V):
@@ -1052,6 +1322,52 @@ class _SwapABCore:
             # No producer_tail: the cluster is one CTA, and each MMA warp issues its ring releases
             # before the S / O commits that the softmax / correction WGs wait on before exit.
 
+        elif const_expr(self.mixed_v) and wg_idx >= NUM_WG:
+            # WG4 owns the low 128 channels and WG5 the high 128. Each
+            # stage has exactly 128 arriving threads. The cursor skips the
+            # other half, retaining the PV warp's alternating phase order.
+            assert num_d_tiles == NUM_V_WG == 2
+            dm = wg_idx - NUM_WG
+            v_state = pipeline.make_pipeline_state(Producer, self.num_stages_v)
+            raw_state = pipeline.make_pipeline_state(Consumer, self.num_stages_raw)
+            if dm == 1:
+                raw_state.advance()
+                v_state.advance()
+            first_key = Int32(0)
+            end_key = seqlen_k
+            if const_expr(window_size_left is not None):
+                first_key = cutlass.max(first_key, seqlen_k - 1 - window_size_left)
+            if const_expr(window_size_right is not None):
+                end_key = cutlass.min(end_key, seqlen_k + window_size_right)
+
+            raw = cute.make_rmem_tensor((8, 8), cutlass.Float8E4M3FN)
+            for stripe in cutlass.range(num_n_blocks * num_pv_k_tiles, unroll=1):
+                pipeline_raw.consumer_wait(raw_state)
+                self.read_v_stage(
+                    sRawV[None, None, raw_state.index],
+                    thr_in_wg,
+                    n_block_min * tile_n + stripe * tile_k,
+                    first_key,
+                    end_key,
+                    raw,
+                )
+                pipeline_v.producer_acquire(v_state)
+                slot = v_state.index + self.num_stages_k
+                self.write_v_stage(raw, sVt[None, None, None, slot], thr_in_wg)
+                cute.arch.fence_view_async_shared()
+                # Retain this raw TMA stage until its data has been
+                # converted and stored. The proxy fence orders generic
+                # shared reads/stores against the next asynchronous
+                # overwrite. Lane zero signals release on the whole
+                # warp's behalf only after all lanes cross that fence.
+                cute.arch.sync_warp()
+                pipeline_raw.consumer_release(raw_state)
+                raw_state.advance()
+                raw_state.advance()
+                pipeline_v.producer_commit(v_state)
+                v_state.advance()
+                v_state.advance()
+
         elif warp_idx == mma_qk_warp_id:
             if cutlass.const_expr(setmaxreg):
                 cute.arch.setmaxregister_decrease(num_regs_mma_load)
@@ -1064,13 +1380,13 @@ class _SwapABCore:
             # QK MMA warp: S^T(j) = K(j) Q^T, two 128-token sub-tiles per 256-token block.
             cute.arch.mbarrier_wait(mbar_q_full, phase=0)
 
-            kv_state = pipeline.make_pipeline_state(Consumer, self.num_stages_kv)
+            kv_state = pipeline.make_pipeline_state(Consumer, self.num_stages_k)
             s_state = pipeline.make_pipeline_state(Producer, self.num_stages_s)
             for s in cutlass.range(num_n_blocks):
                 s_token = pipeline_s.producer_try_acquire(s_state)
 
                 # Skip the PV warp's V(j-3) stages and wait until it has issued them (see kv_lookahead).
-                if s >= kv_lookahead + 1:
+                if const_expr(not self.mixed_v) and s >= kv_lookahead + 1:
                     for _ in cutlass.range_constexpr(pv_tiles_per_iter):
                         kv_state.advance()
                 bar_pv_issued.arrive_and_wait()
@@ -1114,25 +1430,25 @@ class _SwapABCore:
 
             # PV MMA warp: O^T(slot j % 2) += V^T(j) P^T(j). Warm-up skips K(0), K(1) and releases the
             # QK warp's first bar_pv_issued waits (see kv_lookahead).
-            kv_state = pipeline.make_pipeline_state(Consumer, self.num_stages_kv)
+            kv_state = pipeline.make_pipeline_state(Consumer, self.num_stages_v)
             p_state = pipeline.make_pipeline_state(Consumer, self.num_stages_p)
             o_state = pipeline.make_pipeline_state(Producer, self.num_stages_o)
             bar_pv_issued.arrive()
             for prefetch_iter in cutlass.range_constexpr(kv_lookahead):
-                if prefetch_iter < num_n_blocks:
+                if const_expr(not self.mixed_v) and prefetch_iter < num_n_blocks:
                     for _ in cutlass.range_constexpr(qk_tiles_per_iter):
                         kv_state.advance()
                 bar_qk_issued.arrive_and_wait()
                 bar_pv_issued.arrive()
 
             for s in cutlass.range(num_n_blocks):
-                if s + kv_lookahead < num_n_blocks:
+                if const_expr(not self.mixed_v) and s + kv_lookahead < num_n_blocks:
                     for _ in cutlass.range_constexpr(qk_tiles_per_iter):
                         kv_state.advance()
                 bar_qk_issued.arrive_and_wait()
 
                 p_token = pipeline_p.consumer_try_wait(p_state)
-                v_token = pipeline_kv.consumer_try_wait(kv_state)
+                v_token = pipeline_v.consumer_try_wait(kv_state)
                 o_token = pipeline_o.producer_try_acquire(o_state)
 
                 pipeline_p.consumer_wait(p_state, p_token)
@@ -1142,8 +1458,11 @@ class _SwapABCore:
                 o_idx = o_state.index
                 for dk in cutlass.range_constexpr(num_pv_k_tiles):
                     for dm in cutlass.range_constexpr(num_d_tiles):
-                        pipeline_kv.consumer_wait(kv_state, v_token)
+                        pipeline_v.consumer_wait(kv_state, v_token)
                         v_stage_idx = kv_state.index
+                        if const_expr(self.mixed_v):
+                            cute.arch.fence_view_async_shared()
+                            v_stage_idx += self.num_stages_k
                         tOtO_slot = tOtO[None, None, None, dm, o_idx]
                         for instr_idx in cutlass.range_constexpr(pv_k_blocks):
                             v_slice = tCrVt[None, None, instr_idx, v_stage_idx]
@@ -1151,10 +1470,10 @@ class _SwapABCore:
                             cute.gemm(mma_atom, tOtO_slot, v_slice, p_slice, tOtO_slot)
                         if dm == num_d_tiles - 1 and dk == num_pv_k_tiles - 1:
                             bar_pv_issued.arrive()
-                        pipeline_kv.consumer_release(kv_state)
+                        pipeline_v.consumer_release(kv_state)
                         kv_state.advance()
                         if dm != num_d_tiles - 1 or dk != num_pv_k_tiles - 1:
-                            v_token = pipeline_kv.consumer_try_wait(kv_state)
+                            v_token = pipeline_v.consumer_try_wait(kv_state)
                 pipeline_p.consumer_release(p_state)
                 p_state.advance()
                 pipeline_o.producer_commit(o_state)
@@ -1502,11 +1821,11 @@ class _SwapABCore:
                 row_sum_final[gi] = cute.arch.warp_reduction_sum(row_sum_final[gi])
                 if lane_idx == 0:
                     sRowSumWarp[wg_warp_idx, gi] = row_sum_final[gi]
-            bar_sum_done.arrive()
+            bar_sum_done.arrive_and_wait_unaligned()
 
-            # StatsReady publishes 1/L after the final max and four warp sums are consumed.
-            bar_stats_ready.arrive_and_wait()
-            cute.autovec_copy(sRowMax, tLrL)
+            # StatsReady publishes the reciprocals independently of sRowMax.
+            bar_stats_ready.arrive_and_wait_unaligned()
+            cute.autovec_copy(sInvSum, tLrL)
 
             o_slot_shape = (*vec_layout.shape, num_d_tiles, self.num_stages_o)
             o_slot_stride = (
@@ -1594,7 +1913,7 @@ class _SwapABCore:
         if lane_owns_head:
             row_max_lane = sRowMax[lane_idx]
 
-        bar_sum_done.arrive_and_wait()
+        bar_sum_done.arrive_and_wait_unaligned()
         if lane_owns_head:
             row_sum_w01 = sRowSumWarp[0, lane_idx] + sRowSumWarp[1, lane_idx]
             row_sum_w23 = sRowSumWarp[2, lane_idx] + sRowSumWarp[3, lane_idx]
@@ -1602,7 +1921,9 @@ class _SwapABCore:
             inv_sum = Float32(0.0)
             if row_sum > Float32(0.0):
                 inv_sum = cute.arch.rcp_approx(row_sum)
-            sRowMax[lane_idx] = inv_sum
+            # Lane h alone reads the four sums for head h. Its first slot can
+            # be reused immediately without overwriting another lane's input.
+            sRowSumWarp[0, lane_idx] = inv_sum
             if cutlass.const_expr(mLSE_partial is not None):
                 if lane_idx < mLSE_partial.shape[1]:
                     lse = -Float32.inf
@@ -1620,7 +1941,7 @@ class _SwapABCore:
         # harmless only because each CTA runs one tile and exits. A persistent version must
         # balance them.
         if not is_empty_split:
-            bar_stats_ready.arrive()
+            bar_stats_ready.arrive_and_wait_unaligned()
 
 
 class FlashAttentionForwardSm100SwapAB:
@@ -1650,7 +1971,9 @@ class FlashAttentionForwardSm100SwapAB:
         seqlen_k_per_split: Optional[int] = None,
         *,
         config: FwdConfig,
+        e4m3_v_page_size: Optional[int] = None,
     ):
+        self.e4m3_v_page_size = e4m3_v_page_size
         # validate_fwd_config fixed the shape and schedule (config.SWAPAB.config); the call
         # site's other facts must not ask for features this kernel does not implement.
         assert config.use_swapab
@@ -1719,7 +2042,12 @@ class FlashAttentionForwardSm100SwapAB:
         assert len(mQ.shape) == (3 if self.is_varlen_q else 4)
         assert len(mK.shape) == 4 and len(mV.shape) == 4
         assert mQ.element_type in (cutlass.Float16, cutlass.BFloat16)
-        assert mQ.element_type == mK.element_type == mV.element_type
+        if const_expr(self.e4m3_v_page_size is not None):
+            assert mPageTable is not None and mQ.element_type == mK.element_type == cutlass.BFloat16
+            assert mV.element_type == cutlass.Float8E4M3FN
+            assert self.head_dim == self.head_dim_v == 256 and self.tile_hq <= MMA_N_MIN
+        else:
+            assert mQ.element_type == mK.element_type == mV.element_type
         if const_expr(not self.is_split_kv):
             assert mO.element_type == mQ.element_type
             assert num_splits_dynamic_ptr is None
@@ -1765,6 +2093,7 @@ class FlashAttentionForwardSm100SwapAB:
             mask_mod=self.mask_mod,
             is_local=self.is_local,
             head_dim_v=self.head_dim_v,
+            e4m3_v_page_size=self.e4m3_v_page_size,
         )
         problem_size = (batch, num_heads, num_heads_kv, seqlen_k)
         # Stock conventions carried through: window sizes as resolved by
